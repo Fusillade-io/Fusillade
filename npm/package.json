@@ -6,7 +6,8 @@
         "fusillade": "bin/fusillade"
     },
     "scripts": {
-        "postinstall": "node install.js"
+        "postinstall": "node install.js",
+        "test": "node --test test/"
     },
     "repository": {
         "type": "git",
@@ -26,5 +27,9 @@
     "bugs": {
         "url": "https://github.com/Fusillade-io/Fusillade/issues"
     },
-    "homepage": "https://fusillade.io/"
+    "homepage": "https://fusillade.io/",
+    "files": [
+        "bin/fusillade",
+        "install.js"
+    ]
 }

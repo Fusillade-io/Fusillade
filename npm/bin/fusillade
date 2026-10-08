@@ -11,8 +11,21 @@ const child = spawn(binaryPath, process.argv.slice(2), {
   stdio: 'inherit'
 });
 
-child.on('close', (code) => {
-  process.exit(code);
+// Ctrl+C already reaches the child through the terminal; stay alive so the
+// child can print its summary. Forward signals that only reach this process.
+process.on('SIGINT', () => {});
+for (const sig of ['SIGTERM', 'SIGHUP']) {
+  process.on(sig, () => child.kill(sig));
+}
+
+child.on('close', (code, signal) => {
+  if (signal) {
+    // Die from the same signal so callers see the real cause (not exit 0).
+    process.removeAllListeners(signal);
+    process.kill(process.pid, signal);
+    return;
+  }
+  process.exit(code ?? 1);
 });
 
 child.on('error', (err) => {

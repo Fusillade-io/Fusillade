@@ -191,3 +191,19 @@ jobs:
 
       - name: Run clippy
         run: cargo clippy --release --all-targets -- -D warnings
+
+  npm:
+    name: npm package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test installer and shim
+        working-directory: npm
+        run: npm test --ignore-scripts

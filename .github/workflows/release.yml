@@ -88,6 +88,13 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # The npm installer refuses binaries that don't match this file.
+      - name: Generate checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
