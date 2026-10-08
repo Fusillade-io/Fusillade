@@ -31,6 +31,20 @@ use tokio::time::{Duration, Instant};
 /// approximately `heap_size` bytes (default 256 KB).
 static LEAKED_RUNTIMES: AtomicUsize = AtomicUsize::new(0);
 
+/// Evaluate a declared module and surface top-level exceptions. QuickJS
+/// reports them through the promise `eval()` returns, not through its
+/// `Result`, so ignoring the promise silently swallows a top-level `throw`.
+/// A promise still pending on real I/O (top-level await) is left running.
+fn eval_module<'js>(
+    module: Module<'js, rquickjs::module::Declared>,
+) -> rquickjs::Result<Module<'js, rquickjs::module::Evaluated>> {
+    let (module, promise) = module.eval()?;
+    match promise.finish::<()>() {
+        Ok(()) | Err(rquickjs::Error::WouldBlock) => Ok(module),
+        Err(e) => Err(e),
+    }
+}
+
 /// Format a CaughtError with detailed message and stack trace (including line numbers)
 fn format_js_error(error: &CaughtError) -> String {
     match error {
@@ -146,8 +160,10 @@ impl Engine {
                 false, // env_passthrough: config not yet known during extraction
             )?;
             let module_name = script_path.to_string_lossy().to_string();
-            let module = Module::declare(ctx.clone(), module_name, script_content)?;
-            let (module, _) = module.eval()?;
+            let module = Module::declare(ctx.clone(), module_name, script_content)
+                .and_then(|m| eval_module(m))
+                .catch(&ctx)
+                .map_err(|e| anyhow::anyhow!("{}", format_js_error(&e)))?;
             if let Ok(options) = module.get::<_, Value>("options") {
                 if options.is_object() {
                     let json_str = json_stringify(ctx.clone(), options)?;
@@ -303,7 +319,7 @@ impl Engine {
                         ));
                     }
                 };
-                let (module, _) = match module.eval().catch(&ctx) {
+                let module = match eval_module(module).catch(&ctx) {
                     Ok(m) => m,
                     Err(e) => {
                         return Some(format!("Script evaluation failed:\n{}", format_js_error(&e)));
@@ -727,7 +743,7 @@ impl Engine {
                                                             return;
                                                         }
                                                     };
-                                                    let (module, _) = match module.eval().catch(&ctx) {
+                                                    let module = match eval_module(module).catch(&ctx) {
                                                         Ok(m) => m,
                                                         Err(e) => {
                                                             eprintln!("[Scenario: {}] Script error:\n{}", scenario_name, format_js_error(&e));
@@ -1048,8 +1064,8 @@ impl Engine {
                                                             return;
                                                         }
                                                     };
-                                                    let (module, _) =
-                                                        match module.eval().catch(&ctx) {
+                                                    let module =
+                                                        match eval_module(module).catch(&ctx) {
                                                             Ok(m) => m,
                                                             Err(e) => {
                                                                 eprintln!(
@@ -1388,7 +1404,7 @@ impl Engine {
                                             return;
                                         }
                                     };
-                                    let (module, _) = match module.eval().catch(&ctx) {
+                                    let module = match eval_module(module).catch(&ctx) {
                                         Ok(m) => m,
                                         Err(e) => {
                                             eprintln!("[Scenario: {}] Script error:\n{}", scenario_name, format_js_error(&e));
@@ -1779,7 +1795,7 @@ impl Engine {
                                             return;
                                         }
                                     };
-                                    let (module, _) = match module.eval().catch(&ctx) {
+                                    let module = match eval_module(module).catch(&ctx) {
                                         Ok(m) => m,
                                         Err(e) => {
                                             eprintln!("Script error:\n{}", format_js_error(&e));
@@ -2312,7 +2328,7 @@ impl Engine {
                 script_path.to_string_lossy().to_string(),
                 script_content,
             )?;
-            let (module, _) = module.eval()?;
+            let module = eval_module(module)?;
 
             if let Ok(setup_fn) = module.get::<_, Function>("setup") {
                 let result = setup_fn.call::<_, Value>(())?;
@@ -2420,7 +2436,7 @@ impl Engine {
                 script_path.to_string_lossy().to_string(),
                 script_content,
             )?;
-            let (module, _) = module.eval()?;
+            let module = eval_module(module)?;
 
             if let Ok(teardown_fn) = module.get::<_, Function>("teardown") {
                 let data_val = if let Some(json) = data {
@@ -2496,7 +2512,7 @@ impl Engine {
                 script_path.to_string_lossy().to_string(),
                 script_content,
             )?;
-            let (module, _) = module.eval()?;
+            let module = eval_module(module)?;
 
             // Check if handleSummary function is exported
             if let Ok(handle_summary_fn) = module.get::<_, Function>("handleSummary") {
@@ -2777,6 +2793,57 @@ export default function() {
             result.is_err(),
             "Expected error for script with syntax error"
         );
+    }
+
+    #[test]
+    fn test_extract_config_reports_top_level_exception() {
+        let engine = Engine::new().unwrap();
+        let script = r#"
+export const options = { workers: 1, iterations: 1 };
+throw new Error("boom at top level");
+export default function() {}
+"#;
+        let err = engine
+            .extract_config(std::path::PathBuf::from("t.js"), script.to_string())
+            .expect_err("top-level throw must fail config extraction");
+        let msg = err.to_string();
+        assert!(msg.contains("boom at top level"), "{msg}");
+        assert!(
+            msg.contains("t.js:3"),
+            "error should point at the line: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_run_load_test_rejects_top_level_exception() {
+        // Config passed directly (not extracted) so the run reaches pre-validation.
+        let engine = Arc::new(Engine::new().unwrap());
+        let script = r#"
+throw new Error("boom in module body");
+export default function() {}
+"#;
+        let config = Config {
+            workers: Some(1),
+            iterations: Some(1),
+            ..Default::default()
+        };
+        let result = engine.run_load_test(
+            std::path::PathBuf::from("t.js"),
+            script.to_string(),
+            config,
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let Err(err) = result else {
+            panic!("top-level throw must abort the run");
+        };
+        assert!(err.to_string().contains("boom in module body"), "{err}");
     }
 
     #[test]

@@ -1124,7 +1124,7 @@ check(response, {
 * `sleep(seconds)`: Pauses the worker for the specified duration (fractional seconds supported). Sleep time is automatically excluded from iteration response time metrics.
 * `sleepRandom(min, max)`: Pauses for a random duration between `min` and `max` seconds. Useful for realistic think times. Sleep time is automatically excluded from iteration response time metrics.
 * `print(message)`: Logs a message to stdout and the worker logs file.
-* `open(path)`: Reads a file from the local filesystem and returns its content as a string. Useful for loading data files (e.g., JSON or CSV). Only available during initialization, not inside the default function. Paths must be relative to the script directory — absolute paths and `..` traversal are rejected for security.
+* `open(path)`: Reads a file from the local filesystem and returns its content as a string. Useful for loading data files (e.g., JSON or CSV). Only available during initialization, not inside the default function. Paths are resolved relative to the current working directory (where you run `fusillade`), not the script's directory. Absolute paths, `..` traversal and symlinks that point outside the working directory are rejected for security. A missing file throws an error naming the path and directory that were tried.
 
 ### segment (Request Grouping)
 

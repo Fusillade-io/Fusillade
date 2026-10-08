@@ -1,4 +1,4 @@
-use rquickjs::{Ctx, Function, Result};
+use rquickjs::{Ctx, Exception, Function, Result};
 use std::fs;
 use std::path::Path;
 
@@ -8,7 +8,7 @@ fn validate_path(path: &str) -> std::result::Result<(), String> {
 
     if p.is_absolute() {
         return Err(format!(
-            "Absolute paths are not allowed: '{}'. Use a path relative to your script directory.",
+            "Absolute paths are not allowed: '{}'. Use a path relative to the working directory.",
             path
         ));
     }
@@ -16,7 +16,7 @@ fn validate_path(path: &str) -> std::result::Result<(), String> {
     for component in p.components() {
         if let std::path::Component::ParentDir = component {
             return Err(format!(
-                "Path traversal ('..') is not allowed: '{}'. Use a path relative to your script directory.",
+                "Path traversal ('..') is not allowed: '{}'. Use a path relative to the working directory.",
                 path
             ));
         }
@@ -26,17 +26,43 @@ fn validate_path(path: &str) -> std::result::Result<(), String> {
 }
 
 fn read_file(path: &str) -> std::result::Result<String, std::io::Error> {
-    validate_path(path)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-    fs::read_to_string(path)
+    read_file_in(&std::env::current_dir()?, path)
+}
+
+/// Read `path` relative to `base`, refusing anything that resolves outside
+/// `base` (absolute paths, `..`, or symlinks pointing elsewhere).
+fn read_file_in(base: &Path, path: &str) -> std::result::Result<String, std::io::Error> {
+    use std::io::{Error, ErrorKind};
+    validate_path(path).map_err(|e| Error::new(ErrorKind::PermissionDenied, e))?;
+    let base = base.canonicalize()?;
+    let resolved = base.join(path).canonicalize().map_err(|e| {
+        Error::new(
+            e.kind(),
+            format!("cannot open '{}' in {}: {}", path, base.display(), e),
+        )
+    })?;
+    if !resolved.starts_with(&base) {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "'{}' resolves outside the working directory (symlink?)",
+                path
+            ),
+        ));
+    }
+    fs::read_to_string(resolved)
 }
 
 pub fn register_sync(ctx: &Ctx) -> Result<()> {
     ctx.globals().set(
         "open",
-        Function::new(ctx.clone(), move |path: String| -> Result<String> {
-            read_file(&path).map_err(|_| rquickjs::Error::new_from_js("IOError", "String"))
-        }),
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, path: String| -> Result<String> {
+                read_file(&path)
+                    .map_err(|e| Exception::throw_message(&ctx, &format!("open(): {}", e)))
+            },
+        ),
     )?;
     Ok(())
 }
@@ -134,6 +160,49 @@ mod tests {
         let filename = file.path().file_name().unwrap().to_str().unwrap();
         let content = read_file(filename).unwrap();
         assert_eq!(content.trim(), "test data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rejects_symlink_escape() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "s3cret").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), base.path().join("link"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path(), base.path().join("dir")).unwrap();
+
+        for p in ["link", "dir/secret"] {
+            let err = read_file_in(base.path(), p).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{p}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_allows_symlink_inside_base() {
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir(base.path().join("data")).unwrap();
+        std::fs::write(base.path().join("data/real.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(
+            base.path().join("data/real.json"),
+            base.path().join("l.json"),
+        )
+        .unwrap();
+        assert_eq!(read_file_in(base.path(), "l.json").unwrap(), "{}");
+    }
+
+    #[test]
+    fn test_missing_file_error_names_path_and_dir() {
+        let base = tempfile::tempdir().unwrap();
+        let err = read_file_in(base.path(), "nope.json").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let msg = err.to_string();
+        assert!(msg.contains("nope.json"), "{msg}");
+        assert!(
+            msg.contains(&*base.path().canonicalize().unwrap().to_string_lossy()),
+            "{msg}"
+        );
     }
 
     #[test]
