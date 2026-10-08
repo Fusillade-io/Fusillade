@@ -291,6 +291,10 @@ enum Commands {
         output: PathBuf,
         #[arg(short, long, default_value_t = 8085)]
         port: u16,
+        /// Interface to listen on. Use 0.0.0.0 only on trusted networks:
+        /// anyone who can reach the recorder can use it as an open proxy.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
     },
     /// Replay failed requests from an errors file
     Replay {
@@ -1098,9 +1102,9 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Record { output, port } => {
+        Commands::Record { output, port, host } => {
             let rt = Runtime::new().context("failed to create Tokio runtime for recorder")?;
-            rt.block_on(fusillade::cli::recorder::run_recorder(output, port))
+            rt.block_on(fusillade::cli::recorder::run_recorder(output, host, port))
         }
         Commands::Replay { input, parallel } => {
             use fusillade::bridge::replay::load_captured_requests;

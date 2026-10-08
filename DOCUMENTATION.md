@@ -1856,12 +1856,15 @@ Starts an interactive proxy to record HTTP traffic and generate a Fusillade scen
 **Options:**
 * `-o, --output <FILE>`: Path to save the generated `.js` flow.
 * `-p, --port <PORT>`: Port to listen on (default: `8085`).
+* `--host <ADDR>`: Interface to listen on (default: `127.0.0.1`). Only use `0.0.0.0` on a trusted network: anyone who can reach the recorder can use it as an open proxy.
 
 **Usage:**
 1. Run `fusillade record -o flow.js`.
 2. Configure your browser or application to use `http://localhost:8085` as an HTTP proxy.
 3. Perform the actions you want to load test.
 4. Press `Ctrl+C` in the terminal to save the script.
+
+The recorder handles plain HTTP proxy requests only (no `CONNECT`/HTTPS tunnelling). Recorded `Authorization`, `Cookie` and `X-Api-Key` headers are written into the script as-is so it can replay them; a warning is printed when that happens, so review the script before sharing it.
 
 ### `fusillade login <TOKEN>`
 Authenticate with Fusillade Cloud using an API key.

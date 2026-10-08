@@ -25,23 +25,47 @@ struct RecorderState {
     client: Client,
 }
 
-pub async fn run_recorder(output: PathBuf, port: u16) -> Result<()> {
-    let state = RecorderState {
+/// Headers that describe a single connection and must not be forwarded by a proxy.
+const HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+];
+
+fn is_hop_by_hop(name: &str) -> bool {
+    HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
+fn new_state() -> Result<RecorderState> {
+    Ok(RecorderState {
         requests: Arc::new(Mutex::new(Vec::new())),
         client: Client::builder()
             .danger_accept_invalid_certs(true)
             .build()?,
-    };
+    })
+}
 
-    let app = Router::new()
-        .fallback(any(handle_proxy))
-        .with_state(state.clone());
+fn router(state: RecorderState) -> Router {
+    Router::new().fallback(any(handle_proxy)).with_state(state)
+}
 
-    println!("Flow Recorder listening on http://0.0.0.0:{}", port);
+pub async fn run_recorder(output: PathBuf, host: String, port: u16) -> Result<()> {
+    let state = new_state()?;
+    let app = router(state.clone());
+
+    println!("Flow Recorder listening on http://{}:{}", host, port);
     println!("Configure your application to use this as a proxy or hit it directly.");
     println!("Press Ctrl+C to stop and save the flow.");
 
-    let listener = TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
+    let listener = TcpListener::bind((host.as_str(), port)).await?;
 
     let server_task = axum::serve(listener, app);
 
@@ -52,8 +76,20 @@ pub async fn run_recorder(output: PathBuf, port: u16) -> Result<()> {
         }
     }
 
-    save_flow(&output, &state.requests.lock().unwrap())?;
+    let requests = state
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    save_flow(&output, &requests)?;
     println!("Flow saved to {:?}", output);
+    let secrets = sensitive_header_names(&requests);
+    if !secrets.is_empty() {
+        eprintln!(
+            "WARNING: the saved script contains credential headers ({}). \
+             Review it before sharing or committing.",
+            secrets.join(", ")
+        );
+    }
 
     Ok(())
 }
@@ -88,12 +124,15 @@ async fn handle_proxy(State(state): State<RecorderState>, req: Request) -> Respo
     }
 
     {
-        let mut reqs = state.requests.lock().unwrap();
+        let mut reqs = state
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         reqs.push(RecordedRequest {
             method: method.to_string(),
             url: url_str.clone(),
-            headers: headers.clone(),
-            body: captured_body.clone(),
+            headers,
+            body: captured_body,
         });
     }
 
@@ -109,13 +148,14 @@ async fn handle_proxy(State(state): State<RecorderState>, req: Request) -> Respo
     };
 
     let mut builder = state.client.request(method, &target_url);
-    for (k, v) in headers {
-        if k.to_lowercase() != "host" && k.to_lowercase() != "content-length" {
+    for (k, v) in &parts.headers {
+        if !is_hop_by_hop(k.as_str()) {
             builder = builder.header(k, v);
         }
     }
-    if let Some(b) = captured_body {
-        builder = builder.body(b);
+    // Forward the original bytes; the lossy string is only for the recording.
+    if !body_bytes.is_empty() {
+        builder = builder.body(body_bytes);
     }
 
     match builder.send().await {
@@ -123,7 +163,9 @@ async fn handle_proxy(State(state): State<RecorderState>, req: Request) -> Respo
             let status = resp.status();
             let mut res_builder = Response::builder().status(status);
             for (k, v) in resp.headers() {
-                res_builder = res_builder.header(k, v);
+                if !is_hop_by_hop(k.as_str()) {
+                    res_builder = res_builder.header(k, v);
+                }
             }
             let bytes = resp.bytes().await.unwrap_or_default();
             res_builder.body(Body::from(bytes)).unwrap()
@@ -133,6 +175,25 @@ async fn handle_proxy(State(state): State<RecorderState>, req: Request) -> Respo
             .body(Body::from(format!("Proxy Error: {}", e)))
             .unwrap(),
     }
+}
+
+fn js_str(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
+
+const SENSITIVE: &[&str] = &["authorization", "cookie", "x-api-key"];
+
+/// Credential-bearing header names present in the recording (sorted, unique).
+fn sensitive_header_names(requests: &[RecordedRequest]) -> Vec<String> {
+    let mut names: Vec<String> = requests
+        .iter()
+        .flat_map(|r| r.headers.keys())
+        .map(|k| k.to_ascii_lowercase())
+        .filter(|k| SENSITIVE.contains(&k.as_str()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 pub(crate) fn save_flow(output: &PathBuf, requests: &[RecordedRequest]) -> Result<()> {
@@ -147,21 +208,23 @@ pub(crate) fn save_flow(output: &PathBuf, requests: &[RecordedRequest]) -> Resul
 
     for req in requests {
         js.push_str("    http.request({\n");
-        js.push_str(&format!("        method: '{}',\n", req.method));
-        js.push_str(&format!("        url: '{}',\n", req.url));
+        // JSON strings are valid JS literals, so this escapes quotes,
+        // backslashes and newlines in every recorded value.
+        js.push_str(&format!("        method: {},\n", js_str(&req.method)));
+        js.push_str(&format!("        url: {},\n", js_str(&req.url)));
         if let Some(body) = &req.body {
-            js.push_str(&format!(
-                "        body: {},\n",
-                serde_json::to_string(body).unwrap()
-            ));
+            js.push_str(&format!("        body: {},\n", js_str(body)));
         }
-        if !req.headers.is_empty() {
+        let mut headers: Vec<_> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| !is_hop_by_hop(k))
+            .collect();
+        headers.sort();
+        if !headers.is_empty() {
             js.push_str("        headers: {\n");
-            for (k, v) in &req.headers {
-                if k.to_lowercase() != "content-length" && k.to_lowercase() != "host" {
-                    let escaped_v = v.replace('\\', "\\\\").replace('\'', "\\'");
-                    js.push_str(&format!("            '{}': '{}',\n", k, escaped_v));
-                }
+            for (k, v) in headers {
+                js.push_str(&format!("            {}: {},\n", js_str(k), js_str(v)));
             }
             js.push_str("        },\n");
         }
@@ -198,8 +261,8 @@ mod tests {
         let content = std::fs::read_to_string(tmp.path()).unwrap();
         assert!(content.contains("export const options"));
         assert!(content.contains("export default function()"));
-        assert!(content.contains("method: 'GET'"));
-        assert!(content.contains("url: 'https://api.example.com/users'"));
+        assert!(content.contains(r#"method: "GET""#));
+        assert!(content.contains(r#"url: "https://api.example.com/users""#));
     }
 
     #[test]
@@ -277,7 +340,100 @@ mod tests {
         save_flow(&tmp.path().to_path_buf(), &requests).unwrap();
 
         let content = std::fs::read_to_string(tmp.path()).unwrap();
-        // Single quotes in header values should be escaped
-        assert!(content.contains("it\\'s"));
+        assert!(
+            content.contains(r#""x-test": "it's a \"test\"""#),
+            "{}",
+            content
+        );
+    }
+
+    #[test]
+    fn test_save_flow_escapes_url_and_header_names() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("x-'evil".to_string(), "a\nb".to_string());
+        headers.insert("Connection".to_string(), "keep-alive".to_string());
+        let requests = vec![RecordedRequest {
+            method: "GET".to_string(),
+            url: "https://x.com/?q=');process.exit();('".to_string(),
+            headers,
+            body: None,
+        }];
+        save_flow(&tmp.path().to_path_buf(), &requests).unwrap();
+
+        let content = std::fs::read_to_string(tmp.path()).unwrap();
+        assert!(content.contains(r#"url: "https://x.com/?q=');process.exit();('","#));
+        assert!(content.contains(r#""x-'evil": "a\nb""#), "{}", content);
+        assert!(!content.contains("Connection"), "hop-by-hop header kept");
+    }
+
+    #[test]
+    fn test_sensitive_header_names() {
+        let mut a = make_request("GET", "https://a");
+        a.headers.insert("Authorization".into(), "x".into());
+        a.headers.insert("Accept".into(), "x".into());
+        let mut b = make_request("GET", "https://b");
+        b.headers.insert("cookie".into(), "x".into());
+        b.headers.insert("authorization".into(), "y".into());
+        assert_eq!(
+            sensitive_header_names(&[a, b]),
+            vec!["authorization".to_string(), "cookie".to_string()]
+        );
+        assert!(sensitive_header_names(&[make_request("GET", "https://c")]).is_empty());
+    }
+
+    /// Binary bodies must reach the upstream byte-for-byte, and proxy-only
+    /// headers must not be forwarded.
+    #[tokio::test]
+    async fn test_proxy_forwards_binary_body_and_filters_hop_headers() {
+        use axum::http::HeaderMap;
+
+        async fn echo(headers: HeaderMap, body: axum::body::Bytes) -> Response {
+            Response::builder()
+                .header(
+                    "x-saw-proxy-auth",
+                    headers.contains_key("proxy-authorization").to_string(),
+                )
+                .header("x-saw-custom", headers.contains_key("x-custom").to_string())
+                .body(Body::from(body))
+                .unwrap()
+        }
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}/upload", upstream.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(upstream, Router::new().fallback(any(echo)))
+                .await
+                .unwrap()
+        });
+
+        let state = new_state().unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let app = router(state.clone());
+        tokio::spawn(async move { axum::serve(proxy, app).await.unwrap() });
+
+        let client = Client::builder()
+            .proxy(reqwest::Proxy::http(&proxy_url).unwrap())
+            .build()
+            .unwrap();
+        let payload: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        let resp = client
+            .post(&upstream_url)
+            .header("proxy-authorization", "Basic c2VjcmV0")
+            .header("x-custom", "1")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["x-saw-proxy-auth"], "false");
+        assert_eq!(resp.headers()["x-saw-custom"], "true");
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+        let recorded = state.requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, "POST");
+        assert_eq!(recorded[0].url, upstream_url);
     }
 }
