@@ -81,8 +81,17 @@ fn handle_connection(mut stream: TcpStream, hits: Arc<AtomicUsize>) {
         let method = parts.next().unwrap_or("");
         let path = parts.next().unwrap_or("/");
 
+        let redirect_to: String;
         let (status_line, response_body, extra_header): (&str, Vec<u8>, &str) = match (method, path)
         {
+            // /redirect-to/<host:port> redirects to that server's /echo-headers
+            ("GET", p) if p.starts_with("/redirect-to/") => {
+                redirect_to = format!(
+                    "Location: http://{}/echo-headers\r\n",
+                    &p["/redirect-to/".len()..]
+                );
+                ("302 Found", Vec::new(), redirect_to.as_str())
+            }
             ("GET", "/ok") => ("200 OK", b"hello world".to_vec(), ""),
             ("GET", "/status/500") => ("500 Internal Server Error", b"oops".to_vec(), ""),
             ("POST", "/echo") => ("200 OK", body.clone(), ""),
@@ -620,6 +629,56 @@ export default function () {{
             "check '{name}' did not pass: {:?}",
             report.checks
         );
+    }
+}
+
+/// Authorization/Cookie headers set by the script are kept on same-origin
+/// redirects but never sent to a different origin, on both HTTP paths.
+#[test]
+fn redirect_credentials_do_not_leak_cross_origin() {
+    let a = TestServer::start();
+    let b = TestServer::start();
+    let host = |s: &TestServer| s.base_url.trim_start_matches("http://").to_string();
+    let script = format!(
+        r#"
+const headers = {{ Authorization: 'Bearer secret-token', Cookie: 'sid=secret-cookie' }};
+export default function () {{
+    let same = http.get('{a}/redirect-to/{a_host}', {{ headers }});
+    check(same, {{
+        'same-origin redirect keeps auth': (r) => r.body.includes('secret-token'),
+    }});
+    let cross = http.get('{a}/redirect-to/{b_host}', {{ headers }});
+    check(cross, {{
+        'cross-origin redirect followed': (r) => r.status === 200,
+        'cross-origin drops auth': (r) => !r.body.includes('secret-token'),
+        'cross-origin drops cookie': (r) => !r.body.includes('secret-cookie'),
+    }});
+}}
+"#,
+        a = a.base_url,
+        a_host = host(&a),
+        b_host = host(&b),
+    );
+
+    for no_pool in [false, true] {
+        let config = Config {
+            no_pool: Some(no_pool),
+            ..iterations_config(1, 1)
+        };
+        let report = run_script(script.clone(), config);
+        for name in [
+            "same-origin redirect keeps auth",
+            "cross-origin redirect followed",
+            "cross-origin drops auth",
+            "cross-origin drops cookie",
+        ] {
+            assert_eq!(
+                report.checks.get(name),
+                Some(&(1, 1)),
+                "no_pool={no_pool}: check '{name}' failed: {:?}",
+                report.checks
+            );
+        }
     }
 }
 

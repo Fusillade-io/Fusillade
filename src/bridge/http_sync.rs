@@ -211,6 +211,23 @@ fn redirect_target(
     Some((next.to_string(), matches!(status, 301..=303)))
 }
 
+/// Credentials the script set for one origin must not follow a redirect to
+/// another (same rule as curl and browsers). The cookie jar re-adds cookies
+/// that belong to the new origin.
+fn strip_cross_origin_credentials(headers: &mut HashMap<String, String>, from: &str, to: &str) {
+    let same_origin = match (url::Url::parse(from), url::Url::parse(to)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    };
+    if !same_origin {
+        headers.retain(|k, _| {
+            !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("proxy-authorization")
+                && !k.eq_ignore_ascii_case("cookie")
+        });
+    }
+}
+
 /// Build an http::Request from JS parameters for IoBridge routing
 fn build_http_request(
     method: &str,
@@ -374,6 +391,7 @@ fn run_bridge_request(
                                     && !k.eq_ignore_ascii_case("content-length")
                             });
                         }
+                        strip_cross_origin_credentials(&mut headers, &current_url, &next_url);
                         current_url = next_url;
                         hops += 1;
                         continue;
@@ -511,6 +529,7 @@ fn execute_ureq_request(
                                     && !k.eq_ignore_ascii_case("content-length")
                             });
                         }
+                        strip_cross_origin_credentials(&mut headers, &current_url, &next_url);
                         current_url = next_url;
                         hops += 1;
                         continue;
@@ -1704,6 +1723,38 @@ pub fn register_sync_http(
 #[cfg(test)]
 mod tests {
     use super::raw_http::parse_url;
+    use super::*;
+
+    fn auth_headers() -> HashMap<String, String> {
+        [
+            ("Authorization", "Bearer t"),
+            ("proxy-authorization", "Basic x"),
+            ("Cookie", "a=1"),
+            ("X-Trace", "keep"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn test_strip_cross_origin_credentials() {
+        let mut h = auth_headers();
+        strip_cross_origin_credentials(&mut h, "https://a.com/x", "https://a.com/y");
+        assert_eq!(h.len(), 4, "same origin keeps everything");
+
+        for other in [
+            "https://b.com/y",     // other host
+            "http://a.com/y",      // other scheme
+            "https://a.com:8443/", // other port
+            "not a url",
+        ] {
+            let mut h = auth_headers();
+            strip_cross_origin_credentials(&mut h, "https://a.com/x", other);
+            assert_eq!(h.len(), 1, "{other}: only non-credential headers remain");
+            assert_eq!(h["X-Trace"], "keep");
+        }
+    }
 
     #[test]
     fn parse_url_ip_no_port() {

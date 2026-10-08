@@ -870,7 +870,7 @@ The optional `options` argument supports:
 * `retryDelay` (Number): Initial retry delay in milliseconds. Defaults to `100`. Doubles each retry (up to 32x).
 * `retryOn` (Function): Custom function to determine if request should be retried. Receives response object, returns boolean.
 * `retryDelayFn` (Function): Custom function to calculate retry delay. Receives retry count (1-based), returns delay in milliseconds.
-* `followRedirects` (Boolean): Whether to follow HTTP redirects (3xx). Defaults to `true`.
+* `followRedirects` (Boolean): Whether to follow HTTP redirects (3xx). Defaults to `true`. When a redirect goes to a different origin (scheme, host or port), `Authorization`, `Proxy-Authorization` and `Cookie` headers set by the script are dropped; cookies from the cookie jar that match the new origin are still sent.
 * `maxRedirects` (Number): Maximum number of redirects to follow for this request. Defaults to the global `max_redirects` setting (`10`).
 
 ```javascript
