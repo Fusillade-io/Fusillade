@@ -79,6 +79,17 @@ criteria:
 
 /// Initialize a new Fusillade project with starter files.
 pub fn run_init(output: Option<&Path>, with_config: bool, typescript: bool) -> Result<()> {
+    run_init_in(Path::new("."), output, with_config, typescript)
+}
+
+/// `run_init` with the directory for `fusillade.yaml` passed in, so tests
+/// don't have to change the process-wide working directory.
+fn run_init_in(
+    config_dir: &Path,
+    output: Option<&Path>,
+    with_config: bool,
+    typescript: bool,
+) -> Result<()> {
     let default_name = if typescript { "test.ts" } else { "test.js" };
     let script_path = output.unwrap_or(Path::new(default_name));
 
@@ -105,9 +116,9 @@ pub fn run_init(output: Option<&Path>, with_config: bool, typescript: bool) -> R
     println!("✓ Created {}", script_path.display());
 
     if with_config {
-        let config_path = Path::new("fusillade.yaml");
+        let config_path = config_dir.join("fusillade.yaml");
         if !config_path.exists() {
-            fs::write(config_path, DEFAULT_CONFIG)?;
+            fs::write(&config_path, DEFAULT_CONFIG)?;
             println!("✓ Created fusillade.yaml");
         }
     }
@@ -141,13 +152,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let script_path = temp_dir.path().join("test.js");
 
-        // Change to temp dir so fusillade.yaml is created there
-        let original_dir = std::env::current_dir().unwrap();
-        std::env::set_current_dir(temp_dir.path()).unwrap();
-
-        run_init(Some(&script_path), true, false).unwrap();
-
-        std::env::set_current_dir(original_dir).unwrap();
+        run_init_in(temp_dir.path(), Some(&script_path), true, false).unwrap();
 
         assert!(script_path.exists());
         assert!(temp_dir.path().join("fusillade.yaml").exists());

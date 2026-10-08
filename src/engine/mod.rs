@@ -2377,7 +2377,9 @@ impl Engine {
                 None,
                 false, // env_passthrough: no config for exec command
             )?;
-            let _ = ctx.eval::<Value, _>(script_content)?;
+            ctx.eval::<Value, _>(script_content)
+                .catch(&ctx)
+                .map_err(|e| anyhow::anyhow!("{}", format_js_error(&e)))?;
             Ok::<(), anyhow::Error>(())
         })?;
 
@@ -2844,6 +2846,16 @@ export default function() {}
             panic!("top-level throw must abort the run");
         };
         assert!(err.to_string().contains("boom in module body"), "{err}");
+    }
+
+    #[test]
+    fn test_run_script_propagates_errors() {
+        let engine = Engine::new().unwrap();
+        assert!(engine.run_script("1 + 1").is_ok());
+        let err = engine
+            .run_script("throw new Error('exec failed')")
+            .unwrap_err();
+        assert!(err.to_string().contains("exec failed"), "{err}");
     }
 
     #[test]

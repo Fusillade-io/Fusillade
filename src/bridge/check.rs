@@ -190,8 +190,8 @@ mod tests {
             .iter()
             .map(|(name, success, _)| (name.as_str(), *success))
             .collect();
-        assert_eq!(by_name["status ok"], true);
-        assert_eq!(by_name["has body"], false);
+        assert!(by_name["status ok"]);
+        assert!(!by_name["has body"]);
     }
 
     #[test]

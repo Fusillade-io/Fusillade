@@ -1025,8 +1025,7 @@ fn main() -> Result<()> {
         }
         Commands::Exec { script } => {
             let engine = Engine::new().context("failed to initialize JS engine")?;
-            let _ = engine.run_script(&script);
-            Ok(())
+            engine.run_script(&script)
         }
         Commands::Worker {
             listen,

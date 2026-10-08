@@ -1,5 +1,6 @@
-//! End-to-end distributed mode: a real controller and worker process, a test
-//! dispatched over the HTTP API, and metrics flowing back to the controller.
+//! End-to-end tests of the `fusillade` binary: distributed mode (a real
+//! controller and worker, a test dispatched over the HTTP API, metrics flowing
+//! back) and CLI exit codes.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -219,4 +220,18 @@ fn standalone_worker_start_requires_token() {
         .send()
         .unwrap();
     assert_eq!(resp.status(), 200);
+}
+
+/// `fusillade exec` must exit non-zero when the snippet throws (CI relies on it).
+#[test]
+fn exec_exit_code_reflects_script_errors() {
+    let ok = Command::new(BIN).args(["exec", "1 + 1"]).output().unwrap();
+    assert!(ok.status.success());
+
+    let bad = Command::new(BIN)
+        .args(["exec", "throw new Error('exec failed')"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("exec failed"));
 }
