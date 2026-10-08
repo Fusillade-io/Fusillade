@@ -385,6 +385,7 @@ impl Engine {
                 let rx = rx.clone();
                 let agg_handle = agg_handle.clone();
                 let metrics_url = metrics_url.clone();
+                let metrics_auth = metrics_auth.clone();
 
                 std::thread::spawn(move || {
                     let rt = tokio::runtime::Builder::new_current_thread()
@@ -425,10 +426,13 @@ impl Engine {
                                     };
                                     // Fire and forget reporting
                                     let body = serde_json::to_string(&payload).unwrap_or_default();
-                                    if let Ok(req) = http::Request::builder()
+                                    let req_builder = http::Request::builder()
                                         .method(Method::POST)
                                         .uri(format!("{}/metrics", url))
-                                        .body(body)
+                                        .header("Content-Type", "application/json");
+                                    if let Ok(req) =
+                                        with_metrics_auth(req_builder, metrics_auth.as_deref())
+                                            .body(body)
                                     {
                                         let _ = rt.block_on(client.request(req, false));
                                     }
@@ -1964,13 +1968,7 @@ impl Engine {
                             .uri(url)
                             .header("Content-Type", "application/json");
 
-                        // Add auth header if provided (format: "HeaderName: value")
-                        if let Some(ref auth) = metrics_auth {
-                            if let Some((header_name, header_value)) = auth.split_once(':') {
-                                req_builder =
-                                    req_builder.header(header_name.trim(), header_value.trim());
-                            }
-                        }
+                        req_builder = with_metrics_auth(req_builder, metrics_auth.as_deref());
 
                         if let Ok(req) = req_builder.body(body) {
                             let _ = shared_tokio_rt.block_on(client.request(req, false));
@@ -2100,12 +2098,7 @@ impl Engine {
                         .uri(&summary_url)
                         .header("Content-Type", "application/json");
 
-                    if let Some(ref auth) = metrics_auth {
-                        if let Some((header_name, header_value)) = auth.split_once(':') {
-                            req_builder =
-                                req_builder.header(header_name.trim(), header_value.trim());
-                        }
-                    }
+                    req_builder = with_metrics_auth(req_builder, metrics_auth.as_deref());
 
                     if let Ok(req) = req_builder.body(summary_payload.to_string()) {
                         let _ = shared_tokio_rt.block_on(client.request(req, false));
@@ -2569,6 +2562,17 @@ impl Engine {
 }
 
 /// Format duration in human-readable format (e.g., "1m30s", "45s", "250ms")
+/// Add the `--metrics-auth` header ("HeaderName: value") to a metrics request.
+fn with_metrics_auth(
+    builder: http::request::Builder,
+    auth: Option<&str>,
+) -> http::request::Builder {
+    match auth.and_then(|a| a.split_once(':')) {
+        Some((name, value)) => builder.header(name.trim(), value.trim()),
+        None => builder,
+    }
+}
+
 fn format_duration(d: Duration) -> String {
     let total_secs = d.as_secs();
     let millis = d.subsec_millis();
@@ -2624,6 +2628,24 @@ fn json_parse<'js>(ctx: Ctx<'js>, json: &str) -> Result<Value<'js>, rquickjs::Er
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_with_metrics_auth() {
+        let req = with_metrics_auth(http::Request::builder(), Some("Authorization: Bearer abc"))
+            .body(())
+            .unwrap();
+        assert_eq!(req.headers()["authorization"], "Bearer abc");
+
+        let req = with_metrics_auth(http::Request::builder(), Some("X-Key:v:with:colons"))
+            .body(())
+            .unwrap();
+        assert_eq!(req.headers()["x-key"], "v:with:colons");
+
+        let req = with_metrics_auth(http::Request::builder(), None)
+            .body(())
+            .unwrap();
+        assert!(req.headers().is_empty());
+    }
+
     #[test]
     fn test_parse_duration() {
         assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));

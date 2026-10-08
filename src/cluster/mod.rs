@@ -61,21 +61,31 @@ impl ClusterService {
 
     #[allow(clippy::result_large_err)]
     fn check_auth(&self, request_meta: &tonic::metadata::MetadataMap) -> Result<(), Status> {
-        let expected = match &self.cluster_token {
-            Some(t) => t,
-            None => return Ok(()), // no token configured — open access
-        };
-        let provided = request_meta
+        let header = request_meta
             .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .unwrap_or("");
-        if provided == expected {
+            .and_then(|v| v.to_str().ok());
+        if bearer_ok(self.cluster_token.as_deref(), header) {
             Ok(())
         } else {
             Err(Status::unauthenticated("Invalid or missing cluster token"))
         }
     }
+}
+
+/// Check an `Authorization: Bearer <token>` header value against the expected
+/// token. `expected == None` means auth is disabled and everything passes.
+/// Constant-time comparison so the token can't be recovered via timing.
+pub fn bearer_ok(expected: Option<&str>, header: Option<&str>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    let provided = header.and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    provided.len() == expected.len()
+        && provided
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 /// Dispatch a test to all connected workers
@@ -695,6 +705,19 @@ mod tests {
         );
         let meta = tonic::metadata::MetadataMap::new();
         assert!(service.check_auth(&meta).is_err());
+    }
+
+    #[test]
+    fn test_bearer_ok() {
+        assert!(bearer_ok(None, None));
+        assert!(bearer_ok(None, Some("Bearer anything")));
+        assert!(bearer_ok(Some("tok"), Some("Bearer tok")));
+        assert!(!bearer_ok(Some("tok"), None));
+        assert!(!bearer_ok(Some("tok"), Some("tok")));
+        assert!(!bearer_ok(Some("tok"), Some("Bearer tok2")));
+        assert!(!bearer_ok(Some("tok"), Some("Bearer to")));
+        assert!(!bearer_ok(Some("tok"), Some("Bearer tak")));
+        assert!(!bearer_ok(Some("tok"), Some("Basic tok")));
     }
 
     /// Controller <-> worker protocol over a real in-process gRPC server:

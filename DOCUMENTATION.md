@@ -339,19 +339,20 @@ fusillade run scenarios/checkout.js --out csv=metrics.csv
 
 Coordinate multiple worker nodes to generate massive load.
 
-**Worker:**
-
-```bash
-fusillade worker --listen 0.0.0.0:8080
-```
-
 **Controller:**
 
 ```bash
+export FUSILLADE_CLUSTER_TOKEN=$(openssl rand -hex 32)
 fusillade controller --listen 0.0.0.0:9000
 ```
 
-Workers connect to the controller, and tests are dispatched via the controller's API. See the Kubernetes Deployment section for the full distributed architecture.
+**Worker** (on each load-generating machine, with the same token):
+
+```bash
+fusillade worker --connect controller-host:9001
+```
+
+Workers connect to the controller's gRPC port (listen port + 1), and tests are dispatched via the controller's API. Always set a cluster token when the controller is reachable from other machines: without one, anyone who can reach it can run scripts on every worker. See the Kubernetes Deployment section for the full distributed architecture.
 
 ### HAR & OpenAPI Conversion
 
@@ -1915,14 +1916,16 @@ fusillade convert --input api-spec.yaml --output test.js
 Starts a worker node for distributed testing.
 
 **Options:**
-* `--listen <ADDR>`: Address to bind the worker server (default: `0.0.0.0:8080`).
-* `--connect <ADDR>`: Connect to a Controller (Cluster Mode) instead of listening.
+* `--listen <ADDR>`: Address to bind the standalone worker HTTP API (default: `127.0.0.1:8080`). Its `POST /start` endpoint runs the script it receives, so only bind a non-loopback address together with `--cluster-token`.
+* `--connect <ADDR>`: Connect to a Controller's gRPC port (Cluster Mode) instead of listening.
+* `--cluster-token <TOKEN>`: Shared secret (also `FUSILLADE_CLUSTER_TOKEN`). Sent to the controller when connecting and when streaming metrics; in standalone mode, required as `Authorization: Bearer <TOKEN>` on `POST /start`.
 
 ### `fusillade controller`
 Starts a controller node to orchestrate workers and serves the live dashboard.
 
 **Options:**
-* `--listen <ADDR>`: Address to bind the controller server (default: `0.0.0.0:9000`).
+* `--listen <ADDR>`: Address to bind the controller server (default: `0.0.0.0:9000`). The gRPC port for workers is this port + 1.
+* `--cluster-token <TOKEN>`: Shared secret (also `FUSILLADE_CLUSTER_TOKEN`). When set, workers must present it to register, and `POST /api/dispatch` and `POST /metrics` require `Authorization: Bearer <TOKEN>`. Read-only endpoints (dashboard, `/api/stats`, `/api/workers`, `/api/history`) stay open.
 
 **Web Interface:**
 The controller serves a professional web interface at `http://<listen-addr>/`:
@@ -1950,6 +1953,10 @@ Fusillade can be deployed on Kubernetes for scalable, distributed load testing. 
 ```bash
 # Create namespace
 kubectl apply -f k8s/namespace.yaml
+
+# Shared token that authenticates workers and the dispatch API
+kubectl create secret generic fusillade-cluster -n fusillade \
+  --from-literal=token=$(openssl rand -hex 32)
 
 # Deploy controller and workers
 kubectl apply -f k8s/controller.yaml -n fusillade
@@ -2016,10 +2023,10 @@ Adjust worker resources based on your test complexity and target load.
 | `/dashboard` | GET | Real-time metrics dashboard |
 | `/api/stats` | GET | Current test statistics (JSON) |
 | `/api/workers` | GET | List connected workers |
-| `/api/dispatch` | POST | Dispatch test to all workers |
+| `/api/dispatch` | POST | Dispatch test to all workers (requires token if set) |
 | `/api/history` | GET | Past test runs (from SQLite) |
 | `/api/screenshots` | GET | List saved screenshots |
-| `/metrics` | POST | Receive metrics from workers |
+| `/metrics` | POST | Receive metrics from workers (requires token if set) |
 
 **Running a Test:**
 
@@ -2038,11 +2045,12 @@ curl http://localhost:9000/api/workers
 # Dispatch test to all workers
 curl -X POST http://localhost:9000/api/dispatch \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $FUSILLADE_CLUSTER_TOKEN" \
   -d '{
     "script_content": "export default function() { http.get(\"https://httpbin.org/get\"); }",
     "config": {
-      "vus": 10,
-      "duration_secs": 60
+      "workers": 10,
+      "duration": "60s"
     }
   }'
 # Returns: {"success":true,"workers_dispatched":3,"message":"Test dispatched to 3 workers"}
@@ -2340,7 +2348,7 @@ When running with `--headless --interactive`, Fusillade accepts commands via std
 | `fusillade convert file.har` | Convert HAR to JS |
 | `fusillade login <token>` | Authenticate with Fusillade Cloud |
 | `fusillade whoami` | Check authentication status |
-| `fusillade worker --listen 0.0.0.0:8080` | Start worker node |
+| `fusillade worker --connect host:9001` | Start worker node and join a controller |
 | `fusillade controller --listen 0.0.0.0:9000` | Start controller node |
 
 ---
@@ -2490,11 +2498,11 @@ If you're hitting memory limits, consider:
 
 3. **Use distributed mode:** Spread workers across multiple machines
    ```bash
-   # On worker nodes
-   fusillade worker --listen 0.0.0.0:8080
-   
-   # On controller
-   fusillade run script.js --execution distributed --workers node1:8080,node2:8080
+   # On the controller (FUSILLADE_CLUSTER_TOKEN set on all nodes)
+   fusillade controller --listen 0.0.0.0:9000
+
+   # On each worker node
+   fusillade worker --connect controller-host:9001
    ```
 
 ### Internal Memory Safety

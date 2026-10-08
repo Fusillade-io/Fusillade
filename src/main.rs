@@ -259,7 +259,7 @@ enum Commands {
         shell: Shell,
     },
     Worker {
-        #[arg(short, long, default_value = "0.0.0.0:8080")]
+        #[arg(short, long, default_value = "127.0.0.1:8080")]
         listen: String,
         #[arg(short, long)]
         connect: Option<String>,
@@ -1032,7 +1032,7 @@ fn main() -> Result<()> {
             let rt = Runtime::new().context("failed to create Tokio runtime for worker")?;
             rt.block_on(async {
                 let engine = Engine::new().context("failed to initialize JS engine")?;
-                let server = WorkerServer::new(engine);
+                let server = WorkerServer::new(engine, cluster_token.clone());
                 if let Some(addr) = connect {
                     server
                         .connect_to_controller(addr, cluster_token)

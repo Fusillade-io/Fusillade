@@ -23,6 +23,12 @@ spec:
       - name: controller
         image: fusillade:latest
         command: ["fusillade", "controller", "--listen", "0.0.0.0:9000"]
+        env:
+        - name: FUSILLADE_CLUSTER_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: fusillade-cluster
+              key: token
         ports:
         - name: http
           containerPort: 9000

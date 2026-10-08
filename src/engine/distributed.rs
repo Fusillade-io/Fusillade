@@ -9,13 +9,16 @@ use crate::stats::db::HistoryDb;
 use crate::stats::{Metric, ReportStats, SharedAggregator};
 use anyhow::Result;
 use axum::{
-    extract::State,
-    response::Html,
+    extract::{Request, State},
+    http::{header::AUTHORIZATION, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tower_http::services::ServeDir;
 
@@ -41,20 +44,50 @@ pub struct WorkerStatus {
 
 pub struct WorkerServer {
     engine: Arc<Engine>,
+    cluster_token: Option<String>,
+}
+
+/// State for the standalone worker HTTP API.
+#[derive(Clone)]
+struct WorkerState {
+    engine: Arc<Engine>,
+    cluster_token: Option<String>,
 }
 
 impl WorkerServer {
-    pub fn new(engine: Engine) -> Self {
+    pub fn new(engine: Engine, cluster_token: Option<String>) -> Self {
         Self {
             engine: Arc::new(engine),
+            cluster_token,
         }
     }
 
-    pub async fn run(self, addr: String) -> Result<()> {
-        let app = Router::new()
-            .route("/status", get(handle_status))
+    fn router(&self) -> Router {
+        let protected = Router::new()
             .route("/start", post(handle_start))
-            .with_state(self.engine);
+            .route_layer(middleware::from_fn_with_state(
+                self.cluster_token.clone(),
+                require_token,
+            ));
+        Router::new()
+            .route("/status", get(handle_status))
+            .merge(protected)
+            .with_state(WorkerState {
+                engine: self.engine.clone(),
+                cluster_token: self.cluster_token.clone(),
+            })
+    }
+
+    pub async fn run(self, addr: String) -> Result<()> {
+        if self.cluster_token.is_none() {
+            eprintln!(
+                "WARNING: Worker running without authentication — anyone who can reach \
+                 {} can run scripts on this machine. \
+                 Use --cluster-token or FUSILLADE_CLUSTER_TOKEN to enable auth.",
+                addr
+            );
+        }
+        let app = self.router();
 
         println!("Worker listening on {}", addr);
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -74,7 +107,10 @@ impl WorkerServer {
         };
 
         println!("Connecting to Controller at {}...", grpc_addr);
-        let mut client = ClusterClient::connect(grpc_addr).await?;
+        let mut client = ClusterClient::connect(grpc_addr.clone()).await?;
+        let metrics_auth = cluster_token
+            .as_ref()
+            .map(|t| format!("Authorization: Bearer {}", t));
         println!("Connected!");
 
         let (tx, rx) = tokio::sync::mpsc::channel(10);
@@ -117,53 +153,20 @@ impl WorkerServer {
                 Some(controller_command::Cmd::StartTest(start_test)) => {
                     println!("Received StartTest command");
 
-                    // Parse config from JSON
                     let config: Config = match serde_json::from_str(&start_test.config_json) {
                         Ok(c) => c,
                         Err(e) => {
-                            eprintln!(
-                                "WARNING: Failed to parse config JSON, using defaults: {}",
-                                e
-                            );
-                            Config::default()
+                            eprintln!("Rejecting test: invalid config JSON: {}", e);
+                            send_finished(&tx_clone, &worker_id_clone).await;
+                            continue;
                         }
                     };
 
-                    // Save assets to local disk before running
                     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                    for (path, content) in &start_test.assets {
-                        let p = PathBuf::from(path);
-                        // Validate: reject paths with '..' components
-                        if p.components().any(|c| c == std::path::Component::ParentDir) {
-                            eprintln!("WARNING: Skipping asset with path traversal: {}", path);
-                            continue;
-                        }
-                        // Validate: resolved path must stay within working directory
-                        let resolved = cwd.join(&p);
-                        match resolved.canonicalize().or_else(|_| {
-                            // File doesn't exist yet; canonicalize the parent instead
-                            if let Some(parent) = resolved.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                                parent
-                                    .canonicalize()
-                                    .map(|cp| cp.join(resolved.file_name().unwrap_or_default()))
-                            } else {
-                                Err(std::io::Error::other("no parent"))
-                            }
-                        }) {
-                            Ok(canonical) if canonical.starts_with(&cwd) => {}
-                            _ => {
-                                eprintln!(
-                                    "WARNING: Skipping asset that escapes working directory: {}",
-                                    path
-                                );
-                                continue;
-                            }
-                        }
-                        if let Some(parent) = p.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(p, content);
+                    if let Err(e) = save_assets(&cwd, &start_test.assets) {
+                        eprintln!("Rejecting test: {}", e);
+                        send_finished(&tx_clone, &worker_id_clone).await;
+                        continue;
                     }
 
                     let script_content = start_test.script_content.clone();
@@ -172,12 +175,12 @@ impl WorkerServer {
                     let tx_finished = tx_clone.clone();
                     let wid = worker_id_clone.clone();
 
-                    // Get metrics URL from controller
                     let metrics_url = if start_test.metrics_url.is_empty() {
                         None
                     } else {
-                        Some(start_test.metrics_url.clone())
+                        Some(resolve_metrics_url(&start_test.metrics_url, &grpc_addr))
                     };
+                    let metrics_auth = metrics_auth.clone();
 
                     // Create control channel for graceful stop
                     let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel();
@@ -187,25 +190,30 @@ impl WorkerServer {
                     }
                     let control_tx_clone = control_tx.clone();
 
-                    // Run test in background
+                    // Run test in background. run_load_test blocks and owns its own
+                    // runtimes, so it must not run on an async worker thread.
                     tokio::spawn(async move {
                         println!("Starting load test...");
                         if metrics_url.is_some() {
                             println!("Streaming metrics to controller");
                         }
-                        let result = engine_clone.run_load_test(
-                            script_path,
-                            script_content,
-                            config,
-                            true, // json output
-                            None, // export_json
-                            None, // export_html
-                            metrics_url,
-                            None, // metrics_auth
-                            Some(ctrl_rx),
-                            None,
-                            None,
-                        );
+                        let result = tokio::task::spawn_blocking(move || {
+                            engine_clone.run_load_test(
+                                script_path,
+                                script_content,
+                                config,
+                                true, // json output
+                                None, // export_json
+                                None, // export_html
+                                metrics_url,
+                                metrics_auth,
+                                Some(ctrl_rx),
+                                None,
+                                None,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("test thread panicked: {}", e)));
 
                         // Clear the control sender when test finishes
                         {
@@ -225,13 +233,7 @@ impl WorkerServer {
                             }
                         }
 
-                        // Notify controller that test is finished
-                        let finished = WorkerMessage {
-                            msg: Some(worker_message::Msg::TestFinished(TestFinished {
-                                worker_id: wid,
-                            })),
-                        };
-                        let _ = tx_finished.send(finished).await;
+                        send_finished(&tx_finished, &wid).await;
                     });
                 }
                 Some(controller_command::Cmd::StopTest(_)) => {
@@ -261,74 +263,130 @@ async fn handle_status() -> Json<WorkerStatus> {
 }
 
 async fn handle_start(
-    State(engine): State<Arc<Engine>>,
+    State(state): State<WorkerState>,
     Json(payload): Json<StartTestRequest>,
-) -> Json<WorkerStatus> {
-    let script_path = PathBuf::from(payload.script_name);
-    let script_content = payload.script_content;
-    let config = payload.config;
-    let metrics_url = payload.controller_metrics_url;
-
-    // Save assets to local disk before running
-    if let Some(assets) = payload.assets {
+) -> (StatusCode, Json<WorkerStatus>) {
+    if let Some(assets) = &payload.assets {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        for (path, content) in assets {
-            let p = PathBuf::from(&path);
-            // Validate: reject paths with '..' components
-            if p.components().any(|c| c == std::path::Component::ParentDir) {
-                eprintln!("WARNING: Skipping asset with path traversal: {}", path);
-                continue;
-            }
-            // Validate: resolved path must stay within working directory
-            let resolved = cwd.join(&p);
-            match resolved.canonicalize().or_else(|_| {
-                // File doesn't exist yet; canonicalize the parent instead
-                if let Some(parent) = resolved.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                    parent
-                        .canonicalize()
-                        .map(|cp| cp.join(resolved.file_name().unwrap_or_default()))
-                } else {
-                    Err(std::io::Error::other("no parent"))
-                }
-            }) {
-                Ok(canonical) if canonical.starts_with(&cwd) => {}
-                _ => {
-                    eprintln!(
-                        "WARNING: Skipping asset that escapes working directory: {}",
-                        path
-                    );
-                    continue;
-                }
-            }
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(p, content);
+        if let Err(e) = save_assets(&cwd, assets) {
+            eprintln!("Rejecting test: {}", e);
+            return (StatusCode::BAD_REQUEST, Json(WorkerStatus { status: e }));
         }
     }
 
-    // Spawn the test in a background task
-    tokio::spawn(async move {
-        // Run load test. If metrics_url is present, we need to stream metrics there.
-        let _ = engine.run_load_test(
-            script_path,
-            script_content,
-            config,
+    let engine = state.engine;
+    let metrics_auth = state
+        .cluster_token
+        .map(|t| format!("Authorization: Bearer {}", t));
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = engine.run_load_test(
+            PathBuf::from(payload.script_name),
+            payload.script_content,
+            payload.config,
             true,
             None,
             None,
-            metrics_url,
+            payload.controller_metrics_url,
+            metrics_auth,
             None,
             None,
             None,
-            None,
-        );
+        ) {
+            eprintln!("Test failed: {}", e);
+        }
     });
 
-    Json(WorkerStatus {
-        status: "started".to_string(),
-    })
+    (
+        StatusCode::OK,
+        Json(WorkerStatus {
+            status: "started".to_string(),
+        }),
+    )
+}
+
+async fn send_finished(tx: &tokio::sync::mpsc::Sender<WorkerMessage>, worker_id: &str) {
+    let finished = WorkerMessage {
+        msg: Some(worker_message::Msg::TestFinished(TestFinished {
+            worker_id: worker_id.to_string(),
+        })),
+    };
+    let _ = tx.send(finished).await;
+}
+
+/// Write test assets under `base`. Rejects the whole set if any path is
+/// absolute, contains `..`, goes through a symlink, or can't be written.
+fn save_assets(base: &Path, assets: &HashMap<String, String>) -> Result<(), String> {
+    let base = base
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve working directory: {}", e))?;
+    for (path, content) in assets {
+        let rel = Path::new(path);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("unsafe asset path: {}", path));
+        }
+        let target = base.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create directory for {}: {}", path, e))?;
+            let parent = parent
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve {}: {}", path, e))?;
+            if !parent.starts_with(&base) {
+                return Err(format!("asset escapes working directory: {}", path));
+            }
+        }
+        if target
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(format!("asset path is a symlink: {}", path));
+        }
+        std::fs::write(&target, content).map_err(|e| format!("cannot write {}: {}", path, e))?;
+    }
+    Ok(())
+}
+
+/// The controller advertises its metrics base URL using its listen address,
+/// which is unusable remotely when it is a wildcard (`0.0.0.0`/`[::]`). Swap in
+/// the host the worker actually dialed. Older controllers append `/metrics`;
+/// strip it because the engine adds that path itself.
+fn resolve_metrics_url(metrics_url: &str, controller_addr: &str) -> String {
+    let url = metrics_url.trim_end_matches('/');
+    let url = url.strip_suffix("/metrics").unwrap_or(url);
+    let (Ok(uri), Ok(ctrl)) = (
+        url.parse::<axum::http::Uri>(),
+        controller_addr.parse::<axum::http::Uri>(),
+    ) else {
+        return url.to_string();
+    };
+    match (uri.host(), ctrl.host(), uri.port_u16()) {
+        (Some("0.0.0.0" | "[::]"), Some(ctrl_host), Some(port)) => {
+            format!(
+                "{}://{}:{}",
+                uri.scheme_str().unwrap_or("http"),
+                ctrl_host,
+                port
+            )
+        }
+        _ => url.to_string(),
+    }
+}
+
+/// Reject requests without the cluster bearer token (no-op when unset).
+async fn require_token(State(token): State<Option<String>>, req: Request, next: Next) -> Response {
+    let header = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if crate::cluster::bearer_ok(token.as_deref(), header) {
+        next.run(req).await
+    } else {
+        (StatusCode::UNAUTHORIZED, "invalid or missing cluster token").into_response()
+    }
 }
 
 // --- Controller Side Logic ---
@@ -360,7 +418,8 @@ impl ControllerServer {
         if self.cluster_token.is_none() {
             eprintln!(
                 "WARNING: Cluster running without authentication — \
-                 anyone on the network can register as a worker. \
+                 anyone on the network can register as a worker or dispatch \
+                 scripts to all workers via /api/dispatch. \
                  Use --cluster-token or FUSILLADE_CLUSTER_TOKEN to enable auth."
             );
         }
@@ -393,26 +452,15 @@ impl ControllerServer {
             }
         });
 
-        // Construct metrics URL for workers to send metrics to
-        let metrics_url = format!("http://{}/metrics", addr);
+        // Base URL workers send metric batches to; the engine appends `/metrics`.
+        let metrics_url = format!("http://{}", addr);
 
         let state = ControllerState {
             aggregator: self.aggregator,
             workers,
             metrics_url,
         };
-
-        let app = Router::new()
-            .route("/", get(handle_index))
-            .route("/dashboard", get(handle_dashboard))
-            .route("/metrics", post(handle_metrics))
-            .route("/api/stats", get(handle_api_stats))
-            .route("/api/history", get(handle_api_history))
-            .route("/api/screenshots", get(handle_api_screenshots))
-            .route("/api/workers", get(handle_api_workers))
-            .route("/api/dispatch", post(handle_api_dispatch))
-            .nest_service("/screenshots", ServeDir::new("screenshots"))
-            .with_state(state);
+        let app = controller_router(state, self.cluster_token);
 
         println!("Controller running on http://{}", addr);
         println!("Workers will stream metrics to http://{}/metrics", addr);
@@ -420,6 +468,25 @@ impl ControllerServer {
         axum::serve(listener, app).await?;
         Ok(())
     }
+}
+
+/// Read-only routes stay open so the browser dashboard works; routes that
+/// run scripts or change stats require the cluster token when one is set.
+fn controller_router(state: ControllerState, cluster_token: Option<String>) -> Router {
+    let protected = Router::new()
+        .route("/metrics", post(handle_metrics))
+        .route("/api/dispatch", post(handle_api_dispatch))
+        .route_layer(middleware::from_fn_with_state(cluster_token, require_token));
+    Router::new()
+        .route("/", get(handle_index))
+        .route("/dashboard", get(handle_dashboard))
+        .route("/api/stats", get(handle_api_stats))
+        .route("/api/history", get(handle_api_history))
+        .route("/api/screenshots", get(handle_api_screenshots))
+        .route("/api/workers", get(handle_api_workers))
+        .nest_service("/screenshots", ServeDir::new("screenshots"))
+        .merge(protected)
+        .with_state(state)
 }
 
 async fn handle_index() -> Html<String> {
@@ -664,29 +731,97 @@ mod tests {
         assert!(json.contains("4"));
     }
 
+    fn assets(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
     #[test]
-    fn test_path_traversal_detection() {
-        // Verify that paths with '..' components are correctly identified
-        use std::path::PathBuf;
+    fn test_save_assets_writes_nested_files() {
+        let dir = tempfile::tempdir().unwrap();
+        save_assets(
+            dir.path(),
+            &assets(&[("a.json", "1"), ("lib/deep/b.js", "2")]),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.json")).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("lib/deep/b.js")).unwrap(),
+            "2"
+        );
+    }
 
-        let dangerous_paths = vec!["../../etc/passwd", "../../../tmp/evil", "foo/../../bar"];
-
-        for path_str in dangerous_paths {
-            let p = PathBuf::from(path_str);
-            let has_parent_dir = p.components().any(|c| c == std::path::Component::ParentDir);
+    #[test]
+    fn test_save_assets_rejects_traversal_and_absolute() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad in ["../evil", "foo/../../evil", "/tmp/evil", "./x", ""] {
             assert!(
-                has_parent_dir,
-                "Should detect path traversal in: {}",
-                path_str
+                save_assets(dir.path(), &assets(&[(bad, "x")])).is_err(),
+                "should reject {:?}",
+                bad
             );
         }
+    }
 
-        let safe_paths = vec!["test.js", "lib/helpers.js", "data/users.json"];
-        for path_str in safe_paths {
-            let p = PathBuf::from(path_str);
-            let has_parent_dir = p.components().any(|c| c == std::path::Component::ParentDir);
-            assert!(!has_parent_dir, "Should not flag safe path: {}", path_str);
-        }
+    #[cfg(unix)]
+    #[test]
+    fn test_save_assets_rejects_symlink_escape() {
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        // Directory symlink pointing outside the base
+        std::os::unix::fs::symlink(outside.path(), base.path().join("link")).unwrap();
+        assert!(save_assets(base.path(), &assets(&[("link/f.txt", "x")])).is_err());
+        assert!(!outside.path().join("f.txt").exists());
+
+        // File symlink (even dangling) must not be written through
+        let target = outside.path().join("victim");
+        std::os::unix::fs::symlink(&target, base.path().join("f.txt")).unwrap();
+        assert!(save_assets(base.path(), &assets(&[("f.txt", "x")])).is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn test_save_assets_reports_write_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory already sits where the file should go
+        std::fs::create_dir(dir.path().join("taken")).unwrap();
+        let err = save_assets(dir.path(), &assets(&[("taken", "x")])).unwrap_err();
+        assert!(err.contains("cannot write"), "{}", err);
+    }
+
+    #[test]
+    fn test_resolve_metrics_url() {
+        let ctrl = "http://10.0.0.5:9001";
+        assert_eq!(
+            resolve_metrics_url("http://0.0.0.0:9000", ctrl),
+            "http://10.0.0.5:9000"
+        );
+        assert_eq!(
+            resolve_metrics_url("http://[::]:9000", ctrl),
+            "http://10.0.0.5:9000"
+        );
+        // Older controllers send the full /metrics path
+        assert_eq!(
+            resolve_metrics_url("http://0.0.0.0:9000/metrics", ctrl),
+            "http://10.0.0.5:9000"
+        );
+        assert_eq!(
+            resolve_metrics_url("http://192.168.1.2:9000/metrics/", ctrl),
+            "http://192.168.1.2:9000"
+        );
+        assert_eq!(
+            resolve_metrics_url("http://ctl.local:9000", "http://controller:9001"),
+            "http://ctl.local:9000"
+        );
+        assert_eq!(
+            resolve_metrics_url("http://0.0.0.0:9000", "http://controller:9001"),
+            "http://controller:9000"
+        );
     }
 
     #[test]

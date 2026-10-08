@@ -24,6 +24,11 @@ spec:
         image: fusillade:latest
         command: ["fusillade", "worker", "--connect", "fusillade-controller:9001"]
         env:
+        - name: FUSILLADE_CLUSTER_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: fusillade-cluster
+              key: token
         - name: RUST_LOG
           value: "info"
         resources:
