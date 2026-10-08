@@ -45,6 +45,146 @@ fn eval_module<'js>(
     }
 }
 
+/// Load the script in a worker's context and return the function each
+/// iteration calls plus the parsed `setup()` data. Errors are logged and
+/// yield `None` (the worker exits).
+///
+/// `scenario` is set as `__SCENARIO` for automatic tagging. `exec_fn` falls
+/// back to `default` when the scenario names a function that doesn't exist.
+fn load_worker_function<'js>(
+    ctx: &Ctx<'js>,
+    worker_id: usize,
+    script_path: &Path,
+    script_content: String,
+    scenario: Option<&str>,
+    exec_fn: &str,
+    setup_data: Option<&str>,
+) -> Option<(Function<'js>, Value<'js>)> {
+    let prefix = scenario.map_or(String::new(), |s| format!("[Scenario: {}] ", s));
+    if let Some(name) = scenario {
+        if let Err(e) = ctx.globals().set("__SCENARIO", name) {
+            eprintln!("[Worker {}] Failed to set scenario: {}", worker_id, e);
+            return None;
+        }
+        crate::bridge::set_current_scenario(name.to_string());
+    }
+
+    let module = match Module::declare(
+        ctx.clone(),
+        script_path.to_string_lossy().to_string(),
+        script_content,
+    )
+    .and_then(|m| eval_module(m))
+    .catch(ctx)
+    {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{}Script error:\n{}", prefix, format_js_error(&e));
+            return None;
+        }
+    };
+
+    let func: Function = match module.get(exec_fn) {
+        Ok(f) => f,
+        Err(_) if exec_fn != "default" => {
+            eprintln!(
+                "{}Function '{}' not found, trying 'default'",
+                prefix, exec_fn
+            );
+            match module.get("default") {
+                Ok(f) => f,
+                Err(_) => {
+                    eprintln!(
+                        "{}No 'default' function found either. Worker exiting.",
+                        prefix
+                    );
+                    return None;
+                }
+            }
+        }
+        Err(_) => {
+            eprintln!(
+                "{}Script error: 'default' function not found. Did you forget to export default function?",
+                prefix
+            );
+            return None;
+        }
+    };
+
+    let data = setup_data
+        .and_then(|json| json_parse(ctx.clone(), json).ok())
+        .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+    Some((func, data))
+}
+
+/// Metric names for a worker's iteration timings, built once per worker.
+struct IterationNames {
+    active: String,
+    total: String,
+}
+
+impl IterationNames {
+    fn new(scenario: Option<&str>) -> Self {
+        match scenario {
+            Some(s) => Self {
+                active: format!("{}::iteration", s),
+                total: format!("{}::iteration_total", s),
+            },
+            None => Self {
+                active: "iteration".to_string(),
+                total: "iteration_total".to_string(),
+            },
+        }
+    }
+}
+
+/// Run one iteration and report `iteration` (active time, excluding
+/// `sleep()`) and `iteration_total` (wall time, for pacing analysis).
+/// Returns the wall time so callers can apply `minIterationDuration`.
+#[inline]
+fn run_iteration<'js>(
+    ctx: &Ctx<'js>,
+    func: &Function<'js>,
+    data: &Value<'js>,
+    iteration: u64,
+    tx: &Sender<Metric>,
+    names: &IterationNames,
+    tags: HashMap<String, String>,
+) -> Duration {
+    crate::bridge::reset_sleep_tracker();
+    let _ = ctx.globals().set("__ITERATION", iteration);
+    let iter_start = Instant::now();
+    let call_result = func.call::<_, ()>((data.clone(),)).catch(ctx);
+    let elapsed = iter_start.elapsed();
+    let active_time = elapsed.saturating_sub(crate::bridge::get_sleep_accumulated());
+
+    let (status, error) = match call_result {
+        Ok(_) => (200, None),
+        Err(e) => (0, Some(format_js_error(&e))),
+    };
+    let _ = tx.send(Metric::Request {
+        name: names.active.clone(),
+        timings: crate::stats::RequestTimings {
+            duration: active_time,
+            ..Default::default()
+        },
+        status,
+        error: error.clone(),
+        tags: tags.clone(),
+    });
+    let _ = tx.send(Metric::Request {
+        name: names.total.clone(),
+        timings: crate::stats::RequestTimings {
+            duration: elapsed,
+            ..Default::default()
+        },
+        status,
+        error,
+        tags,
+    });
+    elapsed
+}
+
 /// Release a JS runtime without running its destructor (see `LEAKED_RUNTIMES`).
 fn leak_runtime(runtime: Runtime, context: Context) {
     runtime.run_gc();
@@ -726,47 +866,18 @@ impl Engine {
                                                         eprintln!("[Worker {}] Failed to register globals: {}", worker_id, e);
                                                         return;
                                                     }
-                                                    if let Err(e) = ctx.globals().set("__SCENARIO", scenario_name.clone()) {
-                                                        eprintln!("[Worker {}] Failed to set scenario: {}", worker_id, e);
+                                                    let Some((func, data_val)) = load_worker_function(
+                                                        &ctx,
+                                                        worker_id,
+                                                        &script_path,
+                                                        script_content,
+                                                        Some(&scenario_name),
+                                                        &exec_fn,
+                                                        setup_data_clone.as_ref().as_deref(),
+                                                    ) else {
                                                         return;
-                                                    }
-                                                    crate::bridge::set_current_scenario(scenario_name.clone());
-
-                                                    let module = match Module::declare(
-                                                        ctx.clone(),
-                                                        script_path.to_string_lossy().to_string(),
-                                                        script_content
-                                                    ).catch(&ctx) {
-                                                        Ok(m) => m,
-                                                        Err(e) => {
-                                                            eprintln!("[Scenario: {}] Script error:\n{}", scenario_name, format_js_error(&e));
-                                                            return;
-                                                        }
                                                     };
-                                                    let module = match eval_module(module).catch(&ctx) {
-                                                        Ok(m) => m,
-                                                        Err(e) => {
-                                                            eprintln!("[Scenario: {}] Script error:\n{}", scenario_name, format_js_error(&e));
-                                                            return;
-                                                        }
-                                                    };
-
-                                                    let func: Function = match module.get(&exec_fn) {
-                                                        Ok(f) => f,
-                                                        Err(_) => match module.get("default") {
-                                                            Ok(f) => f,
-                                                            Err(_) => {
-                                                                eprintln!("[Scenario: {}] No function found. Worker exiting.", scenario_name);
-                                                                return;
-                                                            }
-                                                        }
-                                                    };
-
-                                                    let data_val = if let Some(json) = setup_data_clone.as_ref() {
-                                                        json_parse(ctx.clone(), json).unwrap_or(Value::new_undefined(ctx.clone()))
-                                                    } else {
-                                                        Value::new_undefined(ctx.clone())
-                                                    };
+                                                    let names = IterationNames::new(Some(&scenario_name));
 
                                                     // Arrival-rate worker loop: wait for iteration requests from channel
                                                     while running.load(Ordering::Relaxed) {
@@ -781,53 +892,15 @@ impl Engine {
                                                         // Wait for iteration request with timeout
                                                         match iter_rx.recv_timeout(Duration::from_millis(100)) {
                                                             Ok(iteration_num) => {
-                                                                crate::bridge::reset_sleep_tracker();
-                                                                let _ = ctx.globals().set("__ITERATION", iteration_num);
-                                                                let iter_start = Instant::now();
-                                                                let call_result = func.call::<_, ()>((data_val.clone(),)).catch(&ctx);
-                                                                let elapsed = iter_start.elapsed();
-                                                                let sleep_time = crate::bridge::get_sleep_accumulated();
-                                                                let active_time = elapsed.saturating_sub(sleep_time);
-
-                                                                let timings = crate::stats::RequestTimings { duration: active_time, ..Default::default() };
-                                                                let timings_total = crate::stats::RequestTimings { duration: elapsed, ..Default::default() };
-                                                                let tags: HashMap<String, String> = control_state.get_tags();
-
-                                                                match call_result {
-                                                                    Ok(_) => {
-                                                                        let _ = tx.send(Metric::Request {
-                                                                            name: format!("{}::iteration", scenario_name),
-                                                                            timings,
-                                                                            status: 200,
-                                                                            error: None,
-                                                                            tags: tags.clone(),
-                                                                        });
-                                                                        let _ = tx.send(Metric::Request {
-                                                                            name: format!("{}::iteration_total", scenario_name),
-                                                                            timings: timings_total,
-                                                                            status: 200,
-                                                                            error: None,
-                                                                            tags,
-                                                                        });
-                                                                    }
-                                                                    Err(e) => {
-                                                                        let error_msg = format_js_error(&e);
-                                                                        let _ = tx.send(Metric::Request {
-                                                                            name: format!("{}::iteration", scenario_name),
-                                                                            timings,
-                                                                            status: 0,
-                                                                            error: Some(error_msg.clone()),
-                                                                            tags: tags.clone(),
-                                                                        });
-                                                                        let _ = tx.send(Metric::Request {
-                                                                            name: format!("{}::iteration_total", scenario_name),
-                                                                            timings: timings_total,
-                                                                            status: 0,
-                                                                            error: Some(error_msg),
-                                                                            tags,
-                                                                        });
-                                                                    }
-                                                                }
+                                                                run_iteration(
+                                                                    &ctx,
+                                                                    &func,
+                                                                    &data_val,
+                                                                    iteration_num,
+                                                                    &tx,
+                                                                    &names,
+                                                                    control_state.get_tags(),
+                                                                );
                                                                 iterations_completed.fetch_add(1, Ordering::Relaxed);
                                                             }
                                                             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
@@ -1037,67 +1110,18 @@ impl Engine {
                                                         eprintln!("[Worker {}] Failed to register globals: {}", worker_id, e);
                                                         return;
                                                     }
-                                                    if let Err(e) = ctx.globals()
-                                                        .set("__SCENARIO", scenario_name.clone()) {
-                                                        eprintln!("[Worker {}] Failed to set scenario: {}", worker_id, e);
-                                                        return;
-                                                    }
-                                                    crate::bridge::set_current_scenario(scenario_name.clone());
-
-                                                    let module = match Module::declare(
-                                                        ctx.clone(),
-                                                        script_path.to_string_lossy().to_string(),
+                                                    let Some((func, data_val)) = load_worker_function(
+                                                        &ctx,
+                                                        worker_id,
+                                                        &script_path,
                                                         script_content,
-                                                    )
-                                                    .catch(&ctx)
-                                                    {
-                                                        Ok(m) => m,
-                                                        Err(e) => {
-                                                            eprintln!(
-                                                                "[Scenario: {}] Script error:\n{}",
-                                                                scenario_name,
-                                                                format_js_error(&e)
-                                                            );
-                                                            return;
-                                                        }
+                                                        Some(&scenario_name),
+                                                        &exec_fn,
+                                                        setup_data.as_ref().as_deref(),
+                                                    ) else {
+                                                        return;
                                                     };
-                                                    let module =
-                                                        match eval_module(module).catch(&ctx) {
-                                                            Ok(m) => m,
-                                                            Err(e) => {
-                                                                eprintln!(
-                                                            "[Scenario: {}] Script error:\n{}",
-                                                            scenario_name,
-                                                            format_js_error(&e)
-                                                        );
-                                                                return;
-                                                            }
-                                                        };
-
-                                                    let func: Function = match module.get(&exec_fn)
-                                                    {
-                                                        Ok(f) => f,
-                                                        Err(_) => {
-                                                            eprintln!("[Scenario: {}] Function '{}' not found, trying 'default'", scenario_name, exec_fn);
-                                                            match module.get("default") {
-                                                                Ok(f) => f,
-                                                                Err(_) => {
-                                                                    eprintln!("[Scenario: {}] No 'default' function found either. Worker exiting.", scenario_name);
-                                                                    return;
-                                                                }
-                                                            }
-                                                        }
-                                                    };
-
-                                                    let data_val =
-                                                        if let Some(json) = setup_data.as_ref().as_ref() {
-                                                            json_parse(ctx.clone(), json)
-                                                                .unwrap_or(Value::new_undefined(
-                                                                    ctx.clone(),
-                                                                ))
-                                                        } else {
-                                                            Value::new_undefined(ctx.clone())
-                                                        };
+                                                    let names = IterationNames::new(Some(&scenario_name));
 
                                                     let mut iteration_count: u64 = 0;
                                                     while running_clone.load(Ordering::Relaxed) {
@@ -1115,81 +1139,15 @@ impl Engine {
                                                             break;
                                                         }
 
-                                                        crate::bridge::reset_sleep_tracker();
-                                                        let _ = ctx
-                                                            .globals()
-                                                            .set("__ITERATION", iteration_count);
-                                                        let iter_start = Instant::now();
-                                                        let call_result = func
-                                                            .call::<_, ()>((data_val.clone(),))
-                                                            .catch(&ctx);
-                                                        let elapsed = iter_start.elapsed();
-                                                        let sleep_time =
-                                                            crate::bridge::get_sleep_accumulated();
-                                                        let active_time =
-                                                            elapsed.saturating_sub(sleep_time);
-
-                                                        let timings =
-                                                            crate::stats::RequestTimings {
-                                                                duration: active_time,
-                                                                ..Default::default()
-                                                            };
-                                                        let timings_total =
-                                                            crate::stats::RequestTimings {
-                                                                duration: elapsed,
-                                                                ..Default::default()
-                                                            };
-
-                                                        let tags: HashMap<String, String> =
-                                                            control_state.get_tags();
-
-                                                        match call_result {
-                                                            Ok(_) => {
-                                                                let _ = tx.send(Metric::Request {
-                                                                    name: format!(
-                                                                        "{}::iteration",
-                                                                        scenario_name
-                                                                    ),
-                                                                    timings,
-                                                                    status: 200,
-                                                                    error: None,
-                                                                    tags: tags.clone(),
-                                                                });
-                                                                let _ = tx.send(Metric::Request {
-                                                                    name: format!(
-                                                                        "{}::iteration_total",
-                                                                        scenario_name
-                                                                    ),
-                                                                    timings: timings_total,
-                                                                    status: 200,
-                                                                    error: None,
-                                                                    tags,
-                                                                });
-                                                            }
-                                                            Err(e) => {
-                                                                let error_msg = format_js_error(&e);
-                                                                let _ = tx.send(Metric::Request {
-                                                                    name: format!(
-                                                                        "{}::iteration",
-                                                                        scenario_name
-                                                                    ),
-                                                                    timings,
-                                                                    status: 0,
-                                                                    error: Some(error_msg.clone()),
-                                                                    tags: tags.clone(),
-                                                                });
-                                                                let _ = tx.send(Metric::Request {
-                                                                    name: format!(
-                                                                        "{}::iteration_total",
-                                                                        scenario_name
-                                                                    ),
-                                                                    timings: timings_total,
-                                                                    status: 0,
-                                                                    error: Some(error_msg),
-                                                                    tags,
-                                                                });
-                                                            }
-                                                        }
+                                                        let elapsed = run_iteration(
+                                                            &ctx,
+                                                            &func,
+                                                            &data_val,
+                                                            iteration_count,
+                                                            &tx,
+                                                            &names,
+                                                            control_state.get_tags(),
+                                                        );
 
                                                         iteration_count += 1;
                                                         if let Some(max_iter) = max_iterations {
@@ -1383,49 +1341,18 @@ impl Engine {
                                         eprintln!("[Worker {}] Failed to register globals: {}", worker_id, e);
                                         return;
                                     }
-                                    // Set scenario name global for automatic tagging
-                                    if let Err(e) = ctx.globals().set("__SCENARIO", scenario_name.clone()) {
-                                        eprintln!("[Worker {}] Failed to set scenario: {}", worker_id, e);
+                                    let Some((func, data_val)) = load_worker_function(
+                                        &ctx,
+                                        worker_id,
+                                        &script_path,
+                                        script_content,
+                                        Some(&scenario_name),
+                                        &exec_fn,
+                                        setup_data_clone.as_ref().as_deref(),
+                                    ) else {
                                         return;
-                                    }
-                                    crate::bridge::set_current_scenario(scenario_name.clone());
-
-                                    // Module declaration with better error handling
-                                    let module = match Module::declare(ctx.clone(), script_path.to_string_lossy().to_string(), script_content).catch(&ctx) {
-                                        Ok(m) => m,
-                                        Err(e) => {
-                                            eprintln!("[Scenario: {}] Script error:\n{}", scenario_name, format_js_error(&e));
-                                            return;
-                                        }
                                     };
-                                    let module = match eval_module(module).catch(&ctx) {
-                                        Ok(m) => m,
-                                        Err(e) => {
-                                            eprintln!("[Scenario: {}] Script error:\n{}", scenario_name, format_js_error(&e));
-                                            return;
-                                        }
-                                    };
-
-                                    // Get the exec function (default or custom)
-                                    let func: Function = match module.get(&exec_fn) {
-                                        Ok(f) => f,
-                                        Err(_) => {
-                                            eprintln!("[Scenario: {}] Function '{}' not found, trying 'default'", scenario_name, exec_fn);
-                                            match module.get("default") {
-                                                Ok(f) => f,
-                                                Err(_) => {
-                                                    eprintln!("[Scenario: {}] No 'default' function found either. Worker exiting.", scenario_name);
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                    };
-
-                                    let data_val = if let Some(json) = setup_data_clone.as_ref() {
-                                        json_parse(ctx.clone(), json).unwrap_or(Value::new_undefined(ctx.clone()))
-                                    } else {
-                                        Value::new_undefined(ctx.clone())
-                                    };
+                                    let names = IterationNames::new(Some(&scenario_name));
 
                                     let mut iteration_count: u64 = 0;
                                     while running_clone.load(Ordering::Relaxed) {
@@ -1437,74 +1364,33 @@ impl Engine {
                                             break;
                                         }
 
-                                        // Reset sleep tracker before each iteration
-                                        crate::bridge::reset_sleep_tracker();
-                                        let _ = ctx.globals().set("__ITERATION", iteration_count);
-                                        let iter_start = Instant::now();
-                                        let call_result = func.call::<_, ()>((data_val.clone(),)).catch(&ctx);
-                                        let elapsed = iter_start.elapsed(); // Total elapsed time including sleep
-                                        let sleep_time = crate::bridge::get_sleep_accumulated();
-                                        let active_time = elapsed.saturating_sub(sleep_time); // Actual work time excluding sleep
-
-                                        // Primary metric: iteration (active time only - excludes sleep)
-                                        let timings = crate::stats::RequestTimings { duration: active_time, ..Default::default() };
-                                        // Secondary metric: iteration_total (includes sleep for pacing analysis)
-                                        let timings_total = crate::stats::RequestTimings { duration: elapsed, ..Default::default() };
-
-                                        // Get tags
-                                        let tags: HashMap<String, String> = control_state.get_tags();
-
-                                        match call_result {
-                                            Ok(_) => {
-                                                // Send active time metric (default - what users want to measure)
-                                                let _ = tx.send(Metric::Request {
-                                                    name: format!("{}::iteration", scenario_name),
-                                                    timings,
-                                                    status: 200,
-                                                    error: None,
-                                                    tags: tags.clone(),
-                                                });
-                                                // Send total time metric (includes sleep for throughput/pacing analysis)
-                                                let _ = tx.send(Metric::Request {
-                                                    name: format!("{}::iteration_total", scenario_name),
-                                                    timings: timings_total,
-                                                    status: 200,
-                                                    error: None,
-                                                    tags,
-                                                });
-                                            },
-                                            Err(e) => {
-                                                let error_msg = format_js_error(&e);
-                                                let _ = tx.send(Metric::Request {
-                                                    name: format!("{}::iteration", scenario_name),
-                                                    timings,
-                                                    status: 0,
-                                                    error: Some(error_msg.clone()),
-                                                    tags: tags.clone(),
-                                                });
-                                                let _ = tx.send(Metric::Request {
-                                                    name: format!("{}::iteration_total", scenario_name),
-                                                    timings: timings_total,
-                                                    status: 0,
-                                                    error: Some(error_msg),
-                                                    tags,
-                                                });
-                                            }
+                                        // SharedIterations: claim a slot before running, so the
+                                        // pool runs exactly `iterations` times in total.
+                                        if is_shared_iter
+                                            && shared_iter_counter.fetch_add(1, Ordering::SeqCst)
+                                                >= total_shared_iter
+                                        {
+                                            break;
                                         }
+
+                                        let elapsed = run_iteration(
+                                            &ctx,
+                                            &func,
+                                            &data_val,
+                                            iteration_count,
+                                            &tx,
+                                            &names,
+                                            control_state.get_tags(),
+                                        );
 
                                         iteration_count += 1;
 
-                                        // Check iteration limits based on executor type
-                                        if is_shared_iter {
-                                            // SharedIterations: claim from shared counter
-                                            let claimed = shared_iter_counter.fetch_add(1, Ordering::SeqCst);
-                                            if claimed >= total_shared_iter {
-                                                break; // All iterations consumed
-                                            }
-                                        } else if let Some(max_iter) = max_iterations {
-                                            // PerWorkerIterations: each worker has its own limit
-                                            if iteration_count >= max_iter {
-                                                break;
+                                        if !is_shared_iter {
+                                            if let Some(max_iter) = max_iterations {
+                                                // PerWorkerIterations: each worker has its own limit
+                                                if iteration_count >= max_iter {
+                                                    break;
+                                                }
                                             }
                                         }
                                         if let Some(min_dur) = min_iter_duration {
@@ -1758,137 +1644,100 @@ impl Engine {
                             // Spawn as may coroutine instead of OS thread for higher concurrency
                             // SAFETY: Stack size is configured to be sufficient for JS execution
                             let h = unsafe {
-                                may::coroutine::Builder::new()
-                                .stack_size(stack_sz)
-                                .spawn(move || {
-                                let (runtime, context) = match Self::create_runtime() {
-                                    Ok(rc) => rc,
-                                    Err(e) => {
-                                        eprintln!("[Worker {}] Failed to create JS runtime: {}", worker_id, e);
-                                        return;
-                                    }
-                                };
-                                runtime.set_memory_limit(heap_size);
-                                context.with(|ctx| {
-                                    // Pass std::sync::mpsc::Sender directly - no bridge thread needed!
-                                    // Clone tx since we need it for both bridge and iteration metrics
-                                    if let Err(e) = crate::bridge::register_globals_sync(&ctx, tx.clone(), client, shared_data, worker_id, agg, tokio_rt, jitter, drop_rate, response_sink, io_bridge, env_passthrough) {
-                                        eprintln!("[Worker {}] Failed to register globals: {}", worker_id, e);
-                                        return;
-                                    }
-
-                                    // Module declaration with better error handling
-                                    let module = match Module::declare(ctx.clone(), script_path.to_string_lossy().to_string(), script_content).catch(&ctx) {
-                                        Ok(m) => m,
-                                        Err(e) => {
-                                            eprintln!("Script error:\n{}", format_js_error(&e));
-                                            return;
-                                        }
-                                    };
-                                    let module = match eval_module(module).catch(&ctx) {
-                                        Ok(m) => m,
-                                        Err(e) => {
-                                            eprintln!("Script error:\n{}", format_js_error(&e));
-                                            return;
-                                        }
-                                    };
-                                    let func: Function = match module.get("default") {
-                                        Ok(f) => f,
-                                        Err(_) => {
-                                            eprintln!("Script error: 'default' function not found. Did you forget to export default function?");
-                                            return;
-                                        }
-                                    };
-
-                                    // Parse setup data once
-                                    let data_val = if let Some(json) = setup_data_clone.as_ref() {
-                                        json_parse(ctx.clone(), json).unwrap_or(Value::new_undefined(ctx.clone()))
-                                    } else {
-                                        Value::new_undefined(ctx.clone())
-                                    };
-
-                                    let mut iteration_count: u64 = 0;
-                                    while running_clone.load(Ordering::Relaxed) {
-                                        // Pause logic - use may sleep to yield coroutine
-                                        while control_state.is_paused() && running_clone.load(Ordering::Relaxed) {
-                                            may::coroutine::sleep(Duration::from_millis(100));
-                                        }
-                                        if control_state.is_stopped() || !running_clone.load(Ordering::Relaxed) {
-                                            break;
-                                        }
-
-                                        // Reset sleep tracker before each iteration
-                                        crate::bridge::reset_sleep_tracker();
-                                        let _ = ctx.globals().set("__ITERATION", iteration_count);
-                                        let iter_start = Instant::now();
-                                        let call_result = func.call::<_, ()>((data_val.clone(),)).catch(&ctx);
-                                        let elapsed = iter_start.elapsed(); // Total elapsed time including sleep
-                                        let sleep_time = crate::bridge::get_sleep_accumulated();
-                                        let active_time = elapsed.saturating_sub(sleep_time); // Actual work time excluding sleep
-
-                                        // Primary metric: iteration (active time only - excludes sleep)
-                                        let timings = crate::stats::RequestTimings { duration: active_time, ..Default::default() };
-                                        // Secondary metric: iteration_total (includes sleep for pacing analysis)
-                                        let timings_total = crate::stats::RequestTimings { duration: elapsed, ..Default::default() };
-
-                                        // Get tags
-                                        let tags: HashMap<String, String> = control_state.get_tags();
-
-                                        match call_result {
-                                            Ok(_) => {
-                                                // Send active time metric (default - what users want to measure)
-                                                let _ = tx.send(Metric::Request {
-                                                    name: "iteration".to_string(),
-                                                    timings,
-                                                    status: 200,
-                                                    error: None,
-                                                    tags: tags.clone(),
-                                                });
-                                                // Send total time metric (includes sleep for throughput/pacing analysis)
-                                                let _ = tx.send(Metric::Request {
-                                                    name: "iteration_total".to_string(),
-                                                    timings: timings_total,
-                                                    status: 200,
-                                                    error: None,
-                                                    tags,
-                                                });
-                                            },
+                                may::coroutine::Builder::new().stack_size(stack_sz).spawn(
+                                    move || {
+                                        let (runtime, context) = match Self::create_runtime() {
+                                            Ok(rc) => rc,
                                             Err(e) => {
-                                                let error_msg = format_js_error(&e);
-                                                let _ = tx.send(Metric::Request {
-                                                    name: "iteration".to_string(),
-                                                    timings,
-                                                    status: 0,
-                                                    error: Some(error_msg.clone()),
-                                                    tags: tags.clone(),
-                                                });
-                                                let _ = tx.send(Metric::Request {
-                                                    name: "iteration_total".to_string(),
-                                                    timings: timings_total,
-                                                    status: 0,
-                                                    error: Some(error_msg),
-                                                    tags,
-                                                });
+                                                eprintln!(
+                                                    "[Worker {}] Failed to create JS runtime: {}",
+                                                    worker_id, e
+                                                );
+                                                return;
                                             }
-                                        }
+                                        };
+                                        runtime.set_memory_limit(heap_size);
+                                        context.with(|ctx| {
+                                            // Pass std::sync::mpsc::Sender directly - no bridge thread needed!
+                                            // Clone tx since we need it for both bridge and iteration metrics
+                                            if let Err(e) = crate::bridge::register_globals_sync(
+                                                &ctx,
+                                                tx.clone(),
+                                                client,
+                                                shared_data,
+                                                worker_id,
+                                                agg,
+                                                tokio_rt,
+                                                jitter,
+                                                drop_rate,
+                                                response_sink,
+                                                io_bridge,
+                                                env_passthrough,
+                                            ) {
+                                                eprintln!(
+                                                    "[Worker {}] Failed to register globals: {}",
+                                                    worker_id, e
+                                                );
+                                                return;
+                                            }
 
-                                        iteration_count += 1;
-                                        // Check iteration limit (per-worker-iterations executor)
-                                        if let Some(max_iter) = max_iterations {
-                                            if iteration_count >= max_iter {
-                                                break;
+                                            let Some((func, data_val)) = load_worker_function(
+                                                &ctx,
+                                                worker_id,
+                                                &script_path,
+                                                script_content,
+                                                None,
+                                                "default",
+                                                setup_data_clone.as_ref().as_deref(),
+                                            ) else {
+                                                return;
+                                            };
+                                            let names = IterationNames::new(None);
+
+                                            let mut iteration_count: u64 = 0;
+                                            while running_clone.load(Ordering::Relaxed) {
+                                                // Pause logic - use may sleep to yield coroutine
+                                                while control_state.is_paused()
+                                                    && running_clone.load(Ordering::Relaxed)
+                                                {
+                                                    may::coroutine::sleep(Duration::from_millis(
+                                                        100,
+                                                    ));
+                                                }
+                                                if control_state.is_stopped()
+                                                    || !running_clone.load(Ordering::Relaxed)
+                                                {
+                                                    break;
+                                                }
+
+                                                let elapsed = run_iteration(
+                                                    &ctx,
+                                                    &func,
+                                                    &data_val,
+                                                    iteration_count,
+                                                    &tx,
+                                                    &names,
+                                                    control_state.get_tags(),
+                                                );
+
+                                                iteration_count += 1;
+                                                // Check iteration limit (per-worker-iterations executor)
+                                                if let Some(max_iter) = max_iterations {
+                                                    if iteration_count >= max_iter {
+                                                        break;
+                                                    }
+                                                }
+                                                if let Some(min_dur) = min_iter_duration {
+                                                    if elapsed < min_dur {
+                                                        may::coroutine::sleep(min_dur - elapsed);
+                                                    }
+                                                }
+                                                // No artificial delay - let async I/O provide natural pacing
                                             }
-                                        }
-                                        if let Some(min_dur) = min_iter_duration {
-                                            if elapsed < min_dur {
-                                                may::coroutine::sleep(min_dur - elapsed);
-                                            }
-                                        }
-                                        // No artificial delay - let async I/O provide natural pacing
-                                    }
-                                });
-                                leak_runtime(runtime, context);
-                            })
+                                        });
+                                        leak_runtime(runtime, context);
+                                    },
+                                )
                             };
                             active_legacy_workers
                                 .push((h.expect("Failed to spawn coroutine"), running));
@@ -2826,6 +2675,125 @@ export default function() {}
             .run_script("throw new Error('exec failed')")
             .unwrap_err();
         assert!(err.to_string().contains("exec failed"), "{err}");
+    }
+
+    /// Run `f` inside a fresh JS context (leaked afterwards like real workers).
+    fn with_ctx(f: impl FnOnce(&Ctx)) {
+        let (runtime, context) = Engine::create_runtime().unwrap();
+        context.with(|ctx| f(&ctx));
+        leak_runtime(runtime, context);
+    }
+
+    #[test]
+    fn test_load_worker_function_exec_and_fallback() {
+        let script = "export function named(d) { return 'named:' + d.x; }\n\
+                      export default function(d) { return 'default:' + d.x; }";
+        with_ctx(|ctx| {
+            let path = Path::new("w.js");
+            let (f, data) = load_worker_function(
+                ctx,
+                0,
+                path,
+                script.to_string(),
+                Some("scn"),
+                "named",
+                Some(r#"{"x":1}"#),
+            )
+            .unwrap();
+            assert_eq!(f.call::<_, String>((data,)).unwrap(), "named:1");
+            assert_eq!(ctx.globals().get::<_, String>("__SCENARIO").unwrap(), "scn");
+
+            // Unknown exec function falls back to default; no setup data => undefined
+            let (f, data) =
+                load_worker_function(ctx, 0, path, script.to_string(), None, "missing", None)
+                    .unwrap();
+            assert!(data.is_undefined());
+            let r: String = f
+                .call::<_, String>((Object::new(ctx.clone()).unwrap(),))
+                .unwrap();
+            assert_eq!(r, "default:undefined");
+        });
+    }
+
+    #[test]
+    fn test_load_worker_function_failures() {
+        with_ctx(|ctx| {
+            let path = Path::new("w.js");
+            for script in [
+                "export const x = 1;",                                  // no default
+                "throw new Error('top'); export default function() {}", // throws
+                "export default function( {",                           // syntax error
+            ] {
+                assert!(
+                    load_worker_function(ctx, 0, path, script.to_string(), None, "default", None)
+                        .is_none(),
+                    "{script}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn test_run_iteration_reports_both_metrics() {
+        let script =
+            "export default function(d) { if (d === 'boom') throw new Error('it failed'); }";
+        with_ctx(|ctx| {
+            let (f, _) = load_worker_function(
+                ctx,
+                0,
+                Path::new("w.js"),
+                script.to_string(),
+                None,
+                "default",
+                None,
+            )
+            .unwrap();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let names = IterationNames::new(Some("scn"));
+            let mut tags = HashMap::new();
+            tags.insert("k".to_string(), "v".to_string());
+
+            let ok = Value::new_undefined(ctx.clone());
+            run_iteration(ctx, &f, &ok, 7, &tx, &names, tags.clone());
+            assert_eq!(ctx.globals().get::<_, u64>("__ITERATION").unwrap(), 7);
+
+            let boom = rquickjs::String::from_str(ctx.clone(), "boom")
+                .unwrap()
+                .into_value();
+            run_iteration(ctx, &f, &boom, 8, &tx, &names, tags);
+
+            let got: Vec<(String, u16, Option<String>)> = rx
+                .try_iter()
+                .map(|m| match m {
+                    Metric::Request {
+                        name,
+                        status,
+                        error,
+                        tags,
+                        ..
+                    } => {
+                        assert_eq!(tags["k"], "v");
+                        (name, status, error)
+                    }
+                    other => panic!("unexpected metric {:?}", std::mem::discriminant(&other)),
+                })
+                .collect();
+            assert_eq!(got.len(), 4);
+            assert_eq!(got[0], ("scn::iteration".into(), 200, None));
+            assert_eq!(got[1], ("scn::iteration_total".into(), 200, None));
+            assert_eq!((got[2].0.as_str(), got[2].1), ("scn::iteration", 0));
+            assert!(got[2].2.as_deref().unwrap().contains("it failed"));
+            assert_eq!(got[3].0, "scn::iteration_total");
+        });
+    }
+
+    #[test]
+    fn test_iteration_names_without_scenario() {
+        let n = IterationNames::new(None);
+        assert_eq!(
+            (n.active.as_str(), n.total.as_str()),
+            ("iteration", "iteration_total")
+        );
     }
 
     #[test]

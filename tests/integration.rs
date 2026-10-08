@@ -776,3 +776,54 @@ export default function () {{
     // retry: 1 initial + 2 retries on /status/500, then /echo and /html
     assert_eq!(server.hits.load(Ordering::SeqCst), 5);
 }
+
+/// Every scenario executor runs its own exported function and reports
+/// `<scenario>::iteration` metrics; iteration-bounded executors run exactly
+/// the configured number of iterations.
+#[test]
+fn scenario_executors_run_their_functions() {
+    let server = TestServer::start();
+    let script = format!(
+        r#"
+export function sharedFn() {{ http.get('{base}/ok'); }}
+export function perWorkerFn() {{ http.get('{base}/ok'); }}
+export function arrivalFn() {{ http.get('{base}/ok'); }}
+export function rampFn() {{ http.get('{base}/ok'); }}
+export default function () {{ throw new Error('default must not run'); }}
+"#,
+        base = server.base_url
+    );
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "scenarios": {
+            "shared": { "executor": "shared-iterations", "workers": 3, "iterations": 10, "exec": "sharedFn" },
+            "perworker": { "executor": "per-worker-iterations", "workers": 2, "iterations": 3, "exec": "perWorkerFn" },
+            "arrival": { "executor": "constant-arrival-rate", "rate": 20, "time_unit": "1s", "duration": "1s", "workers": 2, "exec": "arrivalFn" },
+            "ramp": { "executor": "ramping-workers", "schedule": [{ "duration": "2s", "target": 2 }], "exec": "rampFn" }
+        }
+    }))
+    .unwrap();
+
+    let report = run_script(script, config);
+    let count = |name: &str| {
+        report
+            .grouped_requests
+            .get(name)
+            .map(|r| r.total_requests)
+            .unwrap_or(0)
+    };
+
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    assert_eq!(count("shared::iteration"), 10, "shared-iterations total");
+    assert_eq!(count("perworker::iteration"), 6, "2 workers x 3 iterations");
+    let arrivals = count("arrival::iteration");
+    assert!(
+        (10..=25).contains(&arrivals),
+        "~20/s for 1s, got {arrivals}"
+    );
+    assert!(count("ramp::iteration") > 0, "ramping workers ran");
+    assert_eq!(
+        count("shared::iteration_total"),
+        count("shared::iteration"),
+        "both timing metrics per iteration"
+    );
+}
