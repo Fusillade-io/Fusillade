@@ -130,7 +130,7 @@ impl WorkerServer {
         let reg = WorkerMessage {
             msg: Some(worker_message::Msg::Register(RegisterRequest {
                 id: worker_id.clone(),
-                address: "unknown".to_string(),
+                address: sysinfo::System::host_name().unwrap_or_else(|| "unknown".to_string()),
                 available_cpus: std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(1) as u32,
@@ -430,7 +430,9 @@ impl ControllerServer {
 
         // Start gRPC server on port + 1
         let grpc_addr = addr.parse::<std::net::SocketAddr>()?;
-        let grpc_port = grpc_addr.port() + 1;
+        let grpc_port = grpc_addr.port().checked_add(1).ok_or_else(|| {
+            anyhow::anyhow!("listen port must be below 65535 (gRPC uses port + 1)")
+        })?;
         let grpc_addr = std::net::SocketAddr::new(grpc_addr.ip(), grpc_port);
 
         println!("Controller gRPC listening on {}", grpc_addr);

@@ -45,6 +45,14 @@ fn eval_module<'js>(
     }
 }
 
+/// Release a JS runtime without running its destructor (see `LEAKED_RUNTIMES`).
+fn leak_runtime(runtime: Runtime, context: Context) {
+    runtime.run_gc();
+    drop(context);
+    LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
+    std::mem::forget(runtime);
+}
+
 /// Format a CaughtError with detailed message and stack trace (including line numbers)
 fn format_js_error(error: &CaughtError) -> String {
     match error {
@@ -220,13 +228,7 @@ impl Engine {
             }
             Ok::<Option<Config>, anyhow::Error>(None)
         });
-        // Cleanup: run GC and then forget the runtime to prevent cleanup assertion failures
-        // This leaks memory but prevents crashes during runtime shutdown
-        // (rquickjs can fail to clean up all objects due to closures stored in globals)
-        runtime.run_gc();
-        drop(context);
-        LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        std::mem::forget(runtime);
+        leak_runtime(runtime, context);
         config
     }
 
@@ -349,9 +351,7 @@ impl Engine {
                 }
                 None
             });
-            pre_rt.run_gc();
-            drop(pre_ctx);
-            std::mem::forget(pre_rt);
+            leak_runtime(pre_rt, pre_ctx);
 
             if let Some(err_msg) = validation_err {
                 return Err(anyhow::anyhow!("{}", err_msg));
@@ -841,10 +841,7 @@ impl Engine {
                                                         }
                                                     }
                                                 });
-                                                runtime.run_gc();
-                                                std::mem::drop(context);
-                                                LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        std::mem::forget(runtime);
+                                                leak_runtime(runtime, context);
                                             })
                                     };
                                     worker_handles
@@ -1209,10 +1206,7 @@ impl Engine {
                                                         }
                                                     }
                                                 });
-                                                runtime.run_gc();
-                                                std::mem::drop(context);
-                                                LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        std::mem::forget(runtime);
+                                                leak_runtime(runtime, context);
                                             })
                                     };
 
@@ -1522,11 +1516,7 @@ impl Engine {
                                         // This allows maximum throughput when min_iteration_duration is not set
                                     }
                                                 });
-                                                // Cleanup: run GC and forget runtime to prevent assertion failures
-                                                runtime.run_gc();
-                                                std::mem::drop(context);
-                                                LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        std::mem::forget(runtime);
+                                                leak_runtime(runtime, context);
                                             })
                                     };
                                     active_workers.push((
@@ -1897,11 +1887,7 @@ impl Engine {
                                         // No artificial delay - let async I/O provide natural pacing
                                     }
                                 });
-                                // Cleanup: run GC and forget runtime to prevent assertion failures
-                                runtime.run_gc();
-                                std::mem::drop(context);
-                                LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        std::mem::forget(runtime);
+                                leak_runtime(runtime, context);
                             })
                             };
                             active_legacy_workers
@@ -2339,11 +2325,7 @@ impl Engine {
             Ok(None)
         });
 
-        // Cleanup: run GC and forget runtime to prevent assertion failures
-        runtime.run_gc();
-        drop(context);
-        LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        std::mem::forget(runtime);
+        leak_runtime(runtime, context);
         result
     }
 
@@ -2383,11 +2365,7 @@ impl Engine {
             Ok::<(), anyhow::Error>(())
         })?;
 
-        // Cleanup: run GC and forget runtime to prevent assertion failures
-        runtime.run_gc();
-        drop(context);
-        LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        std::mem::forget(runtime);
+        leak_runtime(runtime, context);
         Ok(())
     }
 
@@ -2451,11 +2429,7 @@ impl Engine {
             Ok::<(), anyhow::Error>(())
         });
 
-        // Cleanup: run GC and forget runtime to prevent assertion failures
-        runtime.run_gc();
-        drop(context);
-        LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        std::mem::forget(runtime);
+        leak_runtime(runtime, context);
         Ok(())
     }
 
@@ -2570,11 +2544,7 @@ impl Engine {
             Ok::<(), anyhow::Error>(())
         });
 
-        // Cleanup: run GC and forget runtime to prevent assertion failures
-        runtime.run_gc();
-        drop(context);
-        LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        std::mem::forget(runtime);
+        leak_runtime(runtime, context);
         Ok(())
     }
 }
@@ -2953,19 +2923,16 @@ export default function(): void {}
     }
 
     #[test]
-    fn test_leaked_runtimes_counter() {
-        // Reset counter
-        LEAKED_RUNTIMES.store(0, Ordering::Relaxed);
-        assert_eq!(LEAKED_RUNTIMES.load(Ordering::Relaxed), 0);
-
-        LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        LEAKED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(LEAKED_RUNTIMES.load(Ordering::Relaxed), 3);
-
-        // swap returns old value and resets
-        let leaked = LEAKED_RUNTIMES.swap(0, Ordering::Relaxed);
-        assert_eq!(leaked, 3);
-        assert_eq!(LEAKED_RUNTIMES.load(Ordering::Relaxed), 0);
+    fn test_leak_runtime_with_closures_in_globals() {
+        // The case leak_runtime exists for: Rust closures held by JS globals
+        // make Runtime::drop assert. Leaking must not crash.
+        let (runtime, context) = Engine::create_runtime().unwrap();
+        context.with(|ctx| {
+            let f = rquickjs::Function::new(ctx.clone(), |x: i32| x + 1).unwrap();
+            ctx.globals().set("inc", f).unwrap();
+            let v: i32 = ctx.eval("globalThis.keep = () => inc(1); keep()").unwrap();
+            assert_eq!(v, 2);
+        });
+        leak_runtime(runtime, context);
     }
 }

@@ -119,6 +119,17 @@ fn controller_dispatches_to_worker_and_receives_metrics() {
             .unwrap_or(false)
     });
 
+    let workers: serde_json::Value = http
+        .get(format!("{}/api/workers", api))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_ne!(
+        workers["workers"][0]["address"], "unknown",
+        "worker should register with its hostname"
+    );
+
     let target = start_target();
     let body = serde_json::json!({
         "script_content": format!(
@@ -234,4 +245,14 @@ fn exec_exit_code_reflects_script_errors() {
         .unwrap();
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("exec failed"));
+}
+
+#[test]
+fn controller_rejects_listen_port_without_room_for_grpc() {
+    let out = Command::new(BIN)
+        .args(["controller", "--listen", "127.0.0.1:65535"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("below 65535"));
 }

@@ -103,6 +103,8 @@ struct MeasuredHttpsConnector {
 
 impl MeasuredHttpsConnector {
     pub fn new(http: MeasuredHttpConnector) -> Self {
+        // rustls panics without a process-wide provider; installing is idempotent.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_native_roots()
             .unwrap()
