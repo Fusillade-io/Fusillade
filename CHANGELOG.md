@@ -5,6 +5,33 @@ All notable changes to Fusillade are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-10-08
+
+### Security
+- **The standalone worker (`fusillade worker` without `--connect`) ran any script POSTed to `/start`, with no authentication, on all interfaces.** It now binds `127.0.0.1:8080` by default and, when `--cluster-token` is set, requires `Authorization: Bearer <token>` on `/start`
+- **The controller's `/api/dispatch` and `/metrics` endpoints were open even when a cluster token was configured** (the token only protected gRPC), so anyone who could reach the controller could run scripts on every worker. Both now require the token when one is set; read-only dashboard endpoints stay open
+- **`Authorization`, `Proxy-Authorization` and `Cookie` headers set by a script were forwarded when a redirect pointed to a different host.** They are now dropped when the scheme, host or port changes (cookie-jar cookies for the new origin are still sent)
+- **`fusillade record` was an open proxy on all interfaces.** It now listens on `127.0.0.1` by default (new `--host` flag) and warns when credential headers are written into the generated script
+- `open()` no longer follows symlinks that point outside the working directory
+- Cluster token comparison is constant-time
+- The npm installer verifies the downloaded binary against the release's `SHA256SUMS` and refuses to install on mismatch
+
+### Fixed
+- **Distributed mode did not work.** Workers panicked (`Cannot drop a runtime in a context where blocking is not allowed`) on every dispatched test, and metrics never reached the controller (`/metrics/metrics`, and an unreachable `0.0.0.0` URL when the controller listened on all interfaces). Tests now run and stream metrics to the controller host the worker connected to
+- **An exception thrown at the top level of a script was silently ignored**: the run exited 0, and if it happened before `options` was defined the run fell back to defaults and looped the default function, failing on every iteration. `run` and `validate` now fail with the real error and line
+- **`shared-iterations` ran more iterations than configured** (up to one extra per worker); it now runs exactly `iterations` in total
+- `fusillade exec` always exited 0; it now exits non-zero and prints the error when the snippet throws
+- `fusillade record` corrupted binary request bodies, forwarded hop-by-hop headers, and produced broken scripts for URLs or header names containing quotes
+- `open()` failures produced `Error converting from js 'IOError' into type 'String'`; the error now names the path and directory tried
+- Workers reject bad config JSON instead of silently running with defaults, and fail the test when an asset can't be written
+- Workers register with their hostname instead of `unknown`
+- The npm shim exited 0 when the binary was killed by a signal, and a failed download left a truncated binary behind
+
+### Changed
+- `open()` paths are documented as relative to the working directory (the actual behavior), not the script directory
+- Kubernetes manifests read the cluster token from a `fusillade-cluster` Secret
+- Internal: the four executor worker loops share one setup and iteration implementation
+
 ## [1.6.4] - 2026-06-28
 
 ### Fixed
