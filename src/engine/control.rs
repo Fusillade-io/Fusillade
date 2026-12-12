@@ -32,6 +32,8 @@ pub struct ControlState {
     tags: ArcSwap<HashMap<String, String>>,
     /// Stop flag
     pub stopped: AtomicBool,
+    /// Workers currently running, as last reported by the engine loop
+    active_workers: AtomicUsize,
     /// Accumulated paused duration in milliseconds
     total_paused_ms: AtomicU64,
     /// Timestamp (ms since epoch-ish) when pause started, 0 if not paused
@@ -47,6 +49,7 @@ impl ControlState {
             target_workers: AtomicUsize::new(initial_workers),
             tags: ArcSwap::from_pointee(HashMap::new()),
             stopped: AtomicBool::new(false),
+            active_workers: AtomicUsize::new(0),
             total_paused_ms: AtomicU64::new(0),
             pause_started_ms: AtomicU64::new(0),
             reference_instant: Instant::now(),
@@ -95,6 +98,15 @@ impl ControlState {
     #[allow(dead_code)]
     pub fn get_target_workers(&self) -> usize {
         self.target_workers.load(Ordering::SeqCst)
+    }
+
+    /// Record how many workers are running (called by the engine loop).
+    pub fn set_active_workers(&self, count: usize) {
+        self.active_workers.store(count, Ordering::Relaxed);
+    }
+
+    pub fn active_workers(&self) -> usize {
+        self.active_workers.load(Ordering::Relaxed)
     }
 
     pub fn add_tag(&self, key: String, value: String) {

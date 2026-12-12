@@ -950,75 +950,86 @@ impl StatsAggregator {
         let report = self.to_report();
 
         for (metric_name, thresholds) in criteria {
-            for threshold in thresholds {
-                let parts: Vec<&str> = threshold.split_whitespace().collect();
-                if parts.len() < 3 {
-                    eprintln!(
-                        "Warning: Invalid threshold format '{}' for metric '{}'. Expected format: 'p95 < 500' (spaces required)",
-                        threshold, metric_name
-                    );
-                    continue;
+            if metric_name.contains('{') {
+                // k6 tagged sub-metric (e.g. http_req_duration{name:login}).
+                // Not supported; fail rather than compare against nothing.
+                for threshold in thresholds {
+                    failures.push(format!(
+                        "Threshold UNSUPPORTED: {} '{}' (tag filters in metric names are not supported)",
+                        metric_name, threshold
+                    ));
                 }
+                continue;
+            }
+            for threshold in thresholds {
+                let Some((check_type, operator, value)) = parse_threshold(threshold) else {
+                    // An unparseable threshold must not silently pass in CI.
+                    failures.push(format!(
+                        "Threshold INVALID: {} '{}' (expected e.g. 'p95 < 500' or 'p(95)<500')",
+                        metric_name, threshold
+                    ));
+                    continue;
+                };
+                let check_type = check_type.as_str();
 
-                let check_type = parts[0];
-                let operator = parts[1];
-                let value: f64 = parts[2].parse().unwrap_or(0.0);
-
-                let actual_value = if metric_name == "http_req_duration" {
+                let actual_value: Option<f64> = if metric_name == "http_req_duration" {
                     match check_type {
-                        "p95" => report.p95_latency_ms,
-                        "p99" => report.p99_latency_ms,
-                        "avg" => report.avg_latency_ms,
-                        "max" => report.max_latency_ms as f64,
-                        "min" => report.min_latency_ms as f64,
-                        _ => 0.0,
+                        "p50" | "med" => Some(report.p50_latency_ms),
+                        "p90" => Some(report.p90_latency_ms),
+                        "p95" => Some(report.p95_latency_ms),
+                        "p99" => Some(report.p99_latency_ms),
+                        "avg" => Some(report.avg_latency_ms),
+                        "max" => Some(report.max_latency_ms as f64),
+                        "min" => Some(report.min_latency_ms as f64),
+                        _ => None,
                     }
                 } else if metric_name == "http_req_failed" {
-                    if check_type == "rate" {
-                        if report.total_requests > 0 {
+                    match check_type {
+                        "rate" if report.total_requests > 0 => {
                             let total_errors: usize = report.errors.values().sum();
-                            total_errors as f64 / report.total_requests as f64
-                        } else {
-                            0.0
+                            Some(total_errors as f64 / report.total_requests as f64)
                         }
-                    } else {
-                        0.0
+                        "rate" => Some(0.0),
+                        _ => None,
+                    }
+                } else if metric_name == "http_reqs" {
+                    match check_type {
+                        "count" => Some(report.total_requests as f64),
+                        _ => None,
                     }
                 } else if let Some(h) = report.histograms.get(metric_name) {
                     // Custom Histogram
                     match check_type {
-                        "p95" => h.p95,
-                        "p99" => h.p99,
-                        "p90" => h.p90,
-                        "avg" => h.avg,
-                        "max" => h.max,
-                        "min" => h.min,
-                        "count" => h.count as f64,
-                        _ => 0.0,
+                        "p95" => Some(h.p95),
+                        "p99" => Some(h.p99),
+                        "p90" => Some(h.p90),
+                        "avg" => Some(h.avg),
+                        "max" => Some(h.max),
+                        "min" => Some(h.min),
+                        "count" => Some(h.count as f64),
+                        _ => None,
                     }
                 } else if let Some(r) = report.rates.get(metric_name) {
                     // Custom Rate
-                    if check_type == "rate" {
-                        r.rate
-                    } else {
-                        0.0
-                    }
+                    (check_type == "rate").then_some(r.rate)
                 } else if let Some(val) = report.counters.get(metric_name) {
                     // Custom Counter
-                    if check_type == "count" || check_type == "value" {
-                        *val
-                    } else {
-                        0.0
-                    }
+                    (check_type == "count" || check_type == "value").then_some(*val)
                 } else if let Some(val) = report.gauges.get(metric_name) {
                     // Custom Gauge
-                    if check_type == "value" {
-                        *val
-                    } else {
-                        0.0
-                    }
+                    (check_type == "value").then_some(*val)
                 } else {
-                    0.0
+                    // A custom metric that was never recorded counts as zero
+                    // (a counter that never fired), as before.
+                    Some(0.0)
+                };
+
+                let Some(actual_value) = actual_value else {
+                    failures.push(format!(
+                        "Threshold UNSUPPORTED: {} '{}' (no '{}' value for this metric)",
+                        metric_name, threshold, check_type
+                    ));
+                    continue;
                 };
 
                 let pass = match operator {
@@ -1042,10 +1053,110 @@ impl StatsAggregator {
     }
 }
 
+/// Parse a threshold expression into (stat, operator, value).
+///
+/// Accepts the spaced form (`p95 < 500`), the compact form (`p95<500`) and
+/// k6's percentile syntax (`p(95)<500`, `p(99.9) < 1000`), so k6 scripts
+/// keep their thresholds. Returns None if the expression is malformed.
+pub fn parse_threshold(expr: &str) -> Option<(String, &'static str, f64)> {
+    let expr = expr.trim();
+    let (op_pos, op): (usize, &'static str) = ["<=", ">=", "==", "<", ">"]
+        .iter()
+        .filter_map(|op| expr.find(op).map(|i| (i, *op)))
+        .min_by_key(|(i, op)| (*i, std::cmp::Reverse(op.len())))?;
+    let stat = expr[..op_pos].trim();
+    let value: f64 = expr[op_pos + op.len()..].trim().parse().ok()?;
+    if stat.is_empty() || !value.is_finite() {
+        return None;
+    }
+    let stat = match stat.strip_prefix("p(").and_then(|r| r.strip_suffix(')')) {
+        Some(pct) => {
+            let pct = pct.trim();
+            pct.parse::<f64>().ok()?;
+            format!("p{}", pct)
+        }
+        None => stat.to_string(),
+    };
+    Some((stat, op, value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::time::Duration;
+
+    #[test]
+    fn parse_threshold_accepts_spaced_compact_and_k6_forms() {
+        assert_eq!(
+            parse_threshold("p95 < 500"),
+            Some(("p95".into(), "<", 500.0))
+        );
+        assert_eq!(parse_threshold("p95<500"), Some(("p95".into(), "<", 500.0)));
+        assert_eq!(
+            parse_threshold("p(95)<500"),
+            Some(("p95".into(), "<", 500.0))
+        );
+        assert_eq!(
+            parse_threshold("p(99.9) <= 1000"),
+            Some(("p99.9".into(), "<=", 1000.0))
+        );
+        assert_eq!(
+            parse_threshold("rate<0.01"),
+            Some(("rate".into(), "<", 0.01))
+        );
+        assert_eq!(
+            parse_threshold("count >= 10"),
+            Some(("count".into(), ">=", 10.0))
+        );
+        assert_eq!(parse_threshold("avg==2"), Some(("avg".into(), "==", 2.0)));
+    }
+
+    #[test]
+    fn parse_threshold_rejects_malformed() {
+        assert_eq!(parse_threshold("p95"), None);
+        assert_eq!(parse_threshold("< 500"), None);
+        assert_eq!(parse_threshold("p95 < abc"), None);
+        assert_eq!(parse_threshold("p(x)<5"), None);
+    }
+
+    #[test]
+    fn unsupported_or_invalid_thresholds_fail_instead_of_passing() {
+        let mut agg = StatsAggregator::new();
+        agg.add(Metric::Request {
+            name: "t".to_string(),
+            timings: RequestTimings {
+                duration: Duration::from_millis(10),
+                ..Default::default()
+            },
+            status: 200,
+            error: None,
+            tags: HashMap::new(),
+        });
+        let mut criteria = HashMap::new();
+        criteria.insert(
+            "http_req_duration".to_string(),
+            vec!["p(95)<1000".to_string(), "p50 < 1000".to_string()],
+        );
+        assert!(agg.validate_thresholds(&criteria).is_empty());
+
+        criteria.insert(
+            "http_req_duration".to_string(),
+            vec![
+                "p95 lt 5".to_string(),
+                "p(99.9)<1000".to_string(),
+                "p(95)<1".to_string(),
+            ],
+        );
+        let failures = agg.validate_thresholds(&criteria);
+        assert_eq!(failures.len(), 3, "{failures:?}");
+
+        let mut tagged = HashMap::new();
+        tagged.insert(
+            "http_req_duration{name:login}".to_string(),
+            vec!["p(95)<1000".to_string()],
+        );
+        assert_eq!(agg.validate_thresholds(&tagged).len(), 1);
+    }
 
     #[test]
     fn test_aggregator_math() {

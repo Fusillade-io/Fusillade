@@ -42,6 +42,7 @@ pub struct ScenarioConfig {
     /// Fixed iterations per worker
     pub iterations: Option<u64>,
     /// Ramping schedule (alias: stages)
+    #[serde(alias = "stages")]
     pub schedule: Option<Vec<ScheduleStep>>,
     /// Rate for arrival-rate executors
     pub rate: Option<u64>,
@@ -76,7 +77,8 @@ pub struct Config {
     pub workers: Option<usize>,
     /// Duration of the test (e.g., "10s", "1m")
     pub duration: Option<String>,
-    /// Ramping schedule (stages)
+    /// Ramping schedule (alias: stages)
+    #[serde(alias = "stages")]
     pub schedule: Option<Vec<ScheduleStep>>,
     /// Executor type (constant-workers, ramping-workers, constant-arrival-rate, etc.)
     pub executor: Option<ExecutorType>,
@@ -200,6 +202,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_alias_in_config_files() {
+        let c: Config = serde_yaml::from_str(
+            "stages:\n  - duration: 10s\n    target: 5\nscenarios:\n  a:\n    stages:\n      - duration: 1s\n        target: 2\n",
+        )
+        .unwrap();
+        assert_eq!(c.schedule.as_ref().map(|s| s.len()), Some(1));
+        assert_eq!(
+            c.scenarios.unwrap()["a"]
+                .schedule
+                .as_ref()
+                .map(|s| s[0].target),
+            Some(2)
+        );
+    }
     use schemars::schema_for;
 
     #[test]

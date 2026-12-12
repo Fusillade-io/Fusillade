@@ -702,15 +702,19 @@ Thresholds define pass/fail criteria for CI/CD integration:
 
 | Syntax | Description |
 |--------|-------------|
+| `p50 < 100` | Median under 100ms (`med` also works) |
+| `p90 < 300` | 90th percentile under 300ms |
 | `p95 < 500` | 95th percentile under 500ms |
 | `p99 < 1000` | 99th percentile under 1000ms |
 | `avg < 200` | Average under 200ms |
 | `min > 0` | Minimum greater than 0 |
 | `max < 5000` | Maximum under 5000ms |
 | `rate < 0.01` | Rate under 1% (for error rates) |
-| `count > 100` | Count greater than 100 |
+| `count > 100` | Count greater than 100 (`http_reqs` and custom counters) |
 
-**Note:** Spaces around operators (`<`, `>`) are required.
+Operators: `<`, `<=`, `>`, `>=`, `==`. Spaces are optional, and k6's percentile form is accepted, so `p95<500` and `p(95)<500` mean the same as `p95 < 500`.
+
+A threshold that cannot be parsed, or that asks for a statistic the metric does not have (for example `p(99.9)` or `rate` on `http_req_duration`), fails the run instead of being skipped, so a typo cannot let a CI check pass silently.
 
 Multiple thresholds can be combined - all must pass:
 
@@ -1128,7 +1132,8 @@ check(response, {
 
 ### segment (Request Grouping)
 
-* `segment(name, fn)`: Groups requests under a named category for cleaner metrics reporting. Nested segments create hierarchical names (e.g., `Login::Dashboard`).
+* `segment(name, fn)`: Groups requests under a named category for cleaner metrics reporting. Nested segments create hierarchical names (e.g., `Login::Dashboard`). Returns whatever `fn` returns.
+* `group(name, fn)`: The same function under its k6 name.
 
 ```javascript
 segment('Login Flow', () => {
@@ -1174,9 +1179,10 @@ fusillade run test.js --log-level error   # Only show errors
 ### Environment & Context
 
 * `__ENV`: Object containing all environment variables. Access via `__ENV.API_KEY`.
-* `__WORKER_ID`: The current worker's numeric ID (0-indexed). Useful for partitioning data across workers.
+* `__WORKER_ID`: The current worker's numeric ID, starting at 1. Useful for partitioning data across workers.
+* `__VU`: The same number under its k6 name.
 * `__SCENARIO`: Name of the currently executing scenario (in multi-scenario tests).
-* `__ITERATION`: The current iteration number for this worker (0-indexed).
+* `__ITERATION`: The current iteration number for this worker (0-indexed). `__ITER` is the k6 name for the same value.
 * `__WORKER_STATE`: Per-worker state object that persists across iterations. Use for storing session data, counters, or any state that should survive between iterations.
 
 ```javascript
@@ -1703,6 +1709,8 @@ Executes a load test script.
 * `--metrics-url <URL>`: Stream real-time metrics to a URL during test execution. Sends periodic JSON payloads with RPS, latency, errors, and per-endpoint breakdown (when endpoint tracking is enabled). At test completion, sends a summary to `<URL>/summary` with final endpoint metrics and HTTP status code counts.
 * `--metrics-auth <HEADER>`: Authentication header for metrics URL (format: `HeaderName: value`).
 * `-i, --interactive`: Enable interactive control mode (pause, resume, ramp workers).
+* `--dashboard`: Open a live browser dashboard with charts and controls. See [Live Browser Dashboard](#live-browser-dashboard).
+* `--dashboard-addr <ADDR>`: Address the dashboard listens on (default `127.0.0.1:5680`).
 * `--cloud`: Run on Fusillade Cloud instead of locally.
 * `--region <REGION>`: Cloud region to run in (default: `us-east-1`).
 * `--jitter <DURATION>`: Chaos: Add artificial latency to requests (e.g., `500ms`).
@@ -2326,6 +2334,36 @@ When running with `--headless --interactive`, Fusillade accepts commands via std
 > [!NOTE]
 > Dynamic scaling (`ramp`) is currently supported in single-scenario configurations only. `pause`, `resume`, `tag`, and `stop` are fully supported in all modes.
 
+### Live Browser Dashboard
+
+Add `--dashboard` to watch a run in the browser and steer it without a terminal:
+
+```bash
+fusillade run scenarios/checkout.js --dashboard -w 200 -d 10m
+# Dashboard: http://127.0.0.1:5680/
+```
+
+The page updates every second and shows:
+
+* Requests per second, total requests, p50/p95/p99 latency, errors and active workers
+* Charts of throughput and errors per second, latency per interval and p95 so far, and worker count
+* Per-endpoint latency and errors, check pass rates, and error messages
+* Progress against the planned duration
+
+Controls on the page: **Pause**, **Resume**, **Stop test**, and setting the worker count (single-scenario runs, like `ramp`). It works alongside the terminal UI or `--headless`, so it suits CI runners and remote machines too.
+
+The dashboard listens on `127.0.0.1:5680` by default, so only the local machine can open it. Use `--dashboard-addr` to change it:
+
+```bash
+# Reach the dashboard from other machines (for example a load generator VM)
+fusillade run test.js --dashboard --dashboard-addr 0.0.0.0:5680
+```
+
+> [!WARNING]
+> On a non-local address, anyone who can reach the port can view and control the test. Prefer an SSH tunnel (`ssh -L 5680:127.0.0.1:5680 host`) over exposing it.
+
+The dashboard's API calls carry a random per-run token embedded in the page and must address the dashboard by its own host name, so other websites open in your browser cannot read results or control the test.
+
 ---
 
 ## 13. CLI Quick Reference
@@ -2335,6 +2373,7 @@ When running with `--headless --interactive`, Fusillade accepts commands via std
 | `fusillade run <file>` | Execute a load test |
 | `fusillade run <file> -w 50 -d 5m` | Run with 50 workers for 5 minutes |
 | `fusillade run <file> -i` | Run with interactive control |
+| `fusillade run <file> --dashboard` | Run with a live browser dashboard |
 | `fusillade run <file> --jitter 500ms --drop 0.05` | Run with chaos injection |
 | `fusillade run <file> --dry-run` | Show execution plan without running |
 | `fusillade run <file> --log-filter scenario=<name>` | Filter logs to specific scenario |

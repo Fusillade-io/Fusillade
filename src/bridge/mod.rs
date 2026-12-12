@@ -491,6 +491,8 @@ pub fn register_globals_sync<'js>(
     )?;
 
     globals.set("__WORKER_ID", worker_id)?;
+    // k6 name for the same 1-based worker number.
+    globals.set("__VU", worker_id)?;
 
     // Create empty __WORKER_STATE object that persists across iterations
     // __VU_STATE is kept as alias for backwards compatibility
@@ -574,6 +576,8 @@ pub fn register_globals_sync_fast<'js>(
     )?;
 
     globals.set("__WORKER_ID", worker_id)?;
+    // k6 name for the same 1-based worker number.
+    globals.set("__VU", worker_id)?;
 
     // Create empty __WORKER_STATE object that persists across iterations
     // __VU_STATE is kept as alias for backwards compatibility

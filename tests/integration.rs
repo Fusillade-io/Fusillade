@@ -544,6 +544,50 @@ export default function () {{
     assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
 }
 
+/// k6 scripts keep working: `group()` returns its callback's value, `__VU`
+/// and `__ITER` are defined, and a single-stage `ramping-vus` scenario with
+/// no explicit duration runs for the length of its stage.
+#[test]
+fn k6_style_script_runs() {
+    let server = TestServer::start();
+    let script = format!(
+        r#"
+export default function () {{
+    const res = group('browse', () => http.get('{base}/ok'));
+    check(res, {{ 'group returns the response': (r) => r && r.status === 200 }});
+    check(__VU, {{ '__VU is a 1-based number': (v) => typeof v === 'number' && v >= 1 }});
+    check(__ITER, {{ '__ITER is a number': (v) => typeof v === 'number' && v >= 0 }});
+}}
+"#,
+        base = server.base_url
+    );
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "scenarios": {
+            "ramp": { "executor": "ramping-vus", "stages": [{ "duration": "1s", "target": 2 }] }
+        }
+    }))
+    .unwrap();
+
+    let (report, elapsed) = run_script_timed(script, config);
+    assert!(
+        report.total_requests > 0,
+        "single-stage ramp ran no requests"
+    );
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    assert_eq!(report.failed_iterations, 0);
+    for (name, (passed, total)) in &report.checks {
+        assert!(
+            *total > 0 && passed == total,
+            "check '{name}': {passed}/{total}"
+        );
+    }
+    assert_eq!(report.checks.len(), 3);
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "scenario should last about as long as its stage, took {elapsed:?}"
+    );
+}
+
 /// With an iteration budget the duration is only a cap: the run ends when
 /// every worker has finished its iterations instead of idling until the
 /// duration elapses.

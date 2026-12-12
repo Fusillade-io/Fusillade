@@ -7,14 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-12
+
+### Added
+- **Live browser dashboard: `fusillade run --dashboard`.** Charts of throughput, errors, latency and workers, per-endpoint and check tables, and controls to pause, resume, stop and change the worker count while the test runs. Listens on `127.0.0.1:5680` (change with `--dashboard-addr`); API calls need a per-run token and the dashboard's own Host, so other web pages cannot read or control a run
+- k6 compatibility: `group()` (alias of `segment()`, both now return the callback's value), `__VU` (alias of `__WORKER_ID`) and `__ITER` (alias of `__ITERATION`)
+- Thresholds accept k6's `p(95)<500` form, compact `p95<500`, `p50`/`med` and `p90` for `http_req_duration`, and `count` for `http_reqs`
+
+### Changed
+- **A threshold that cannot be parsed or evaluated now fails the run.** Previously it printed a warning and was skipped (and unknown statistics such as `p50` on `http_req_duration` compared as 0 and always passed), so a k6-style `p(95)<500` threshold silently never ran. k6 tag filters in metric names (`http_req_duration{name:login}`) are not supported and also fail the run
+
 ### Fixed
 - **Cookies leaked between workers.** The cookie jar was stored per OS thread, but workers are green threads sharing carrier threads, so once a script yielded (for example in `sleep()`), workers sent each other's session cookies. Each worker now has its own jar, as documented
 - The `iteration` duration metric and `group()` names had the same problem: another worker on the same carrier could reset the sleep tracker or change the current group. Both are now per worker
 - Runs with an `iterations` budget no longer idle until `duration` elapses after every worker has finished
+- A `ramping-workers` scenario with a single stage ran no workers: the target was only checked once per second, after a short stage had ended. It is now checked every 100 ms, and a scenario with stages but no `duration` lasts as long as its stages instead of the 10 second default
+- `stages` in a YAML or JSON config file was ignored (only `schedule` worked there); it is now accepted, as in script options
 - `iterations` without a `duration` capped the run at 10 seconds, cutting tests short. The cap is now 10 minutes, matching k6's `maxDuration` default
 
 ### Performance
 - **Up to 16% more throughput and 15-20% less CPU per request** on unthrottled HTTP tests (50 workers: 138K to 161K req/s, 66.6 to 53.4 us CPU per request; 500 workers: 152K to 167K req/s)
+- Release benchmark (`benchmark/run.sh`, 50 to 2,000 workers): 7.8% to 11.6% more requests per second than 1.7.0 on every unthrottled scenario, unchanged on think-time-bound ones
 - Fewer metric aggregator threads (cores / 8, between 1 and 4; override with `FUSILLADE_AGGREGATORS`). With cores / 2 consumers they spent ~13x more time waiting on the metrics channel than aggregating
 - URLs are no longer fully parsed for the cookie jar when it is empty, or for connection-reuse accounting
 - Run-level tags are read without taking a shared lock on every iteration

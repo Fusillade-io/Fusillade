@@ -69,17 +69,21 @@ k6 is a trademark of Grafana Labs. Fusillade is not affiliated with Grafana Labs
 
 ### Execution Modes
 ```bash
-# Local run
+# Local run with the terminal UI
 fusillade run test.js
 
-# CI/CD mode (headless + JUnit report)
-fusillade run test.js --headless --out junit=results.xml
+# Live browser dashboard with pause/resume/scale controls
+fusillade run test.js --dashboard
 
-# CSV export
+# CI/CD: headless, non-zero exit code when a threshold fails
+fusillade run test.js --headless --export-json results.json
+
+# CSV, StatsD or OpenTelemetry export
 fusillade run test.js --out csv=metrics.csv
 
-# Distributed mode
-fusillade run test.js --execution distributed --workers host1:8000,host2:8000
+# Distributed mode: a controller and any number of workers
+fusillade controller --listen 0.0.0.0:9000 --cluster-token "$TOKEN"
+fusillade worker --connect controller-host:9001 --cluster-token "$TOKEN"
 ```
 
 ### HAR Import
@@ -104,7 +108,7 @@ fusillade convert --input recording.har --output flow.js
 ## Technology
 
 - **Runtime**: Rust + QuickJS (JavaScript engine)
-- **Concurrency**: OS thread-per-worker model
+- **Concurrency**: green-thread workers (stackful coroutines) multiplexed onto OS threads
 - **Memory**: RAII-based, no garbage collector overhead
 - **Binary Size**: ~35MB
 

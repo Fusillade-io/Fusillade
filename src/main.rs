@@ -168,6 +168,12 @@ enum Commands {
         /// Enable interactive control mode (pause, resume, ramp workers)
         #[arg(long, short = 'i')]
         interactive: bool,
+        /// Open a live browser dashboard with charts and controls (pause, resume, workers, stop)
+        #[arg(long)]
+        dashboard: bool,
+        /// Address for the dashboard; use 0.0.0.0:<port> to reach it from other machines
+        #[arg(long, value_name = "ADDR", default_value = fusillade::dashboard::DEFAULT_ADDR)]
+        dashboard_addr: String,
         /// Run on Fusillade Cloud instead of locally
         #[arg(long)]
         cloud: bool,
@@ -364,6 +370,8 @@ fn main() -> Result<()> {
             drop,
             estimate_cost,
             interactive,
+            dashboard,
+            dashboard_addr,
             cloud,
             region,
             no_endpoint_tracking,
@@ -882,6 +890,36 @@ fn main() -> Result<()> {
             let num_shards = (total_workers_est / 100).clamp(16, 256);
             let shared_aggregator = Arc::new(fusillade::stats::ShardedAggregator::new(num_shards));
 
+            let dashboard_handle = if dashboard {
+                let script_name = scenario
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| scenario.display().to_string());
+                let d = fusillade::dashboard::spawn(
+                    &dashboard_addr,
+                    script_name,
+                    shared_aggregator.clone(),
+                    shared_control_state.clone(),
+                    control_tx.clone(),
+                    tui_total_duration,
+                )?;
+                let shown = if d.addr.ip().is_unspecified() {
+                    format!("localhost:{}", d.addr.port())
+                } else {
+                    d.addr.to_string()
+                };
+                println!("Dashboard: http://{}/", shown);
+                if !d.addr.ip().is_loopback() {
+                    eprintln!(
+                        "Warning: the dashboard listens on {} and anyone who can reach it can view and control this test.",
+                        d.addr
+                    );
+                }
+                Some(d)
+            } else {
+                None
+            };
+
             let tui_handle = if !headless_mode {
                 let agg = shared_aggregator.clone();
                 let cs = shared_control_state.clone();
@@ -938,6 +976,9 @@ fn main() -> Result<()> {
             // Wait for TUI thread to finish
             if let Some(handle) = tui_handle {
                 let _ = handle.join();
+            }
+            if let Some(d) = &dashboard_handle {
+                d.mark_finished();
             }
 
             // Handle OTLP export if --out otlp=<url> is specified

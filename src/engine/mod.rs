@@ -176,6 +176,7 @@ fn run_iteration<'js>(
 ) -> Duration {
     crate::bridge::reset_sleep_tracker();
     let _ = ctx.globals().set("__ITERATION", iteration);
+    let _ = ctx.globals().set("__ITER", iteration);
     let iter_start = Instant::now();
     let call_result = func.call::<_, ()>((data.clone(),)).catch(ctx);
     let elapsed = iter_start.elapsed();
@@ -812,7 +813,18 @@ impl Engine {
                             },
                         );
                         let scenario_duration =
-                            parse_duration(duration).unwrap_or(Duration::from_secs(10));
+                            match (&scenario_config.duration, &scenario_config.schedule) {
+                                // Stages without an explicit duration: the scenario
+                                // lasts as long as its stages, as in k6.
+                                (None, Some(steps)) if !steps.is_empty() => steps
+                                    .iter()
+                                    .map(|s| {
+                                        parse_duration(&s.duration)
+                                            .unwrap_or(Duration::from_secs(10))
+                                    })
+                                    .sum(),
+                                _ => parse_duration(duration).unwrap_or(Duration::from_secs(10)),
+                            };
                         let workers = scenario_config.workers.unwrap_or(1);
                         let max_iterations = scenario_config.iterations;
                         let executor = scenario_config.executor.unwrap_or_default();
@@ -1212,7 +1224,7 @@ impl Engine {
                                     (worker_handle.expect("Failed to spawn coroutine"), running)
                                 };
 
-                                // Ramping control loop - adjust worker count every second
+                                // Ramping control loop - adjust worker count every 100ms so short stages are not skipped
                                 while start_time.elapsed() < scenario_duration {
                                     if control_state.is_stopped() {
                                         break;
@@ -1273,7 +1285,7 @@ impl Engine {
                                     });
 
                                     // Sleep for 1 second before next adjustment
-                                    std::thread::sleep(Duration::from_secs(1));
+                                    std::thread::sleep(Duration::from_millis(100));
                                 }
 
                                 // Stop all remaining workers
@@ -1818,6 +1830,12 @@ impl Engine {
                         }
                     }
                 } // End legacy scaling for this loop tick
+
+                control_state.set_active_workers(if is_multi_scenario {
+                    total_workers
+                } else {
+                    active_legacy_workers.len()
+                });
 
                 // Periodic metrics reporting to external URL
                 if let (Some(ref url), Some(ref client)) = (&metrics_url, &metrics_client) {

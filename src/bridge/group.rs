@@ -1,4 +1,4 @@
-use rquickjs::{Ctx, Function, Result};
+use rquickjs::{Ctx, Function, Result, Value};
 use std::cell::RefCell;
 
 // Coroutine-local: a worker that yields inside group() (e.g. sleep) must not
@@ -37,19 +37,23 @@ fn restore_group(prev: String) {
     });
 }
 
-pub fn register_sync(ctx: &Ctx) -> Result<()> {
-    ctx.globals().set(
-        "segment",
-        Function::new(
-            ctx.clone(),
-            move |name: String, func: Function| -> Result<()> {
-                let prev = set_group(&name);
-                let res: Result<()> = func.call(());
-                restore_group(prev);
-                res
-            },
-        ),
-    )?;
+pub fn register_sync<'js>(ctx: &Ctx<'js>) -> Result<()> {
+    // `group` is the k6 name for the same function. Both return the
+    // callback's return value, as k6's group() does.
+    for name in ["segment", "group"] {
+        ctx.globals().set(
+            name,
+            Function::new(
+                ctx.clone(),
+                move |name: String, func: Function<'js>| -> Result<Value<'js>> {
+                    let prev = set_group(&name);
+                    let res: Result<Value<'js>> = func.call(());
+                    restore_group(prev);
+                    res
+                },
+            ),
+        )?;
+    }
     Ok(())
 }
 
