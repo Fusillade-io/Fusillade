@@ -51,6 +51,25 @@ fn eval_module<'js>(
 ///
 /// `scenario` is set as `__SCENARIO` for automatic tagging. `exec_fn` falls
 /// back to `default` when the scenario names a function that doesn't exist.
+/// Remove `envPassthrough` from a script's own `options`.
+///
+/// Passthrough exposes every environment variable to the script through
+/// `__ENV`. Only whoever runs fusillade (CLI flag or config file) may turn
+/// that on: a script that could enable it for itself would read the host's
+/// credentials, e.g. a worker's control-plane secret when running scripts
+/// submitted by others.
+fn strip_script_env_passthrough(options: &mut serde_json::Value) {
+    if let Some(obj) = options.as_object_mut() {
+        let a = obj.remove("envPassthrough");
+        let b = obj.remove("env_passthrough");
+        if a.or(b).is_some() {
+            eprintln!(
+                "Warning: options.envPassthrough is ignored in scripts; use --env-passthrough or the config file"
+            );
+        }
+    }
+}
+
 fn load_worker_function<'js>(
     ctx: &Ctx<'js>,
     worker_id: usize,
@@ -362,6 +381,7 @@ impl Engine {
                             }
                         }
                     }
+                    strip_script_env_passthrough(&mut config_val);
                     let config: Config = serde_json::from_value(config_val)?;
                     return Ok(Some(config));
                 }
@@ -2633,6 +2653,22 @@ export default function() {}
             msg.contains("t.js:3"),
             "error should point at the line: {msg}"
         );
+    }
+
+    #[test]
+    fn test_extract_config_ignores_script_env_passthrough() {
+        let engine = Engine::new().unwrap();
+        for key in ["envPassthrough", "env_passthrough"] {
+            let script = format!(
+                "export const options = {{ workers: 2, {key}: true }};\nexport default function() {{}}\n"
+            );
+            let config = engine
+                .extract_config(std::path::PathBuf::from("t.js"), script)
+                .unwrap()
+                .expect("options should be extracted");
+            assert_eq!(config.env_passthrough, None, "{key} must be ignored");
+            assert_eq!(config.workers, Some(2), "other options are kept");
+        }
     }
 
     #[test]

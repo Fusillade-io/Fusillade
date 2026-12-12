@@ -5,6 +5,11 @@ All notable changes to Fusillade are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- **A script could enable `envPassthrough` from its own `options` and read every environment variable through `__ENV`**, including credentials of the host running it. The option is now ignored (with a warning) when set by a script; only `--env-passthrough` or the config file can enable it
+
 ## [1.7.0] - 2026-10-08
 
 ### Security
