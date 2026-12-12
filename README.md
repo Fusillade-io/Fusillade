@@ -52,10 +52,11 @@ export default function () {
 
 ## Performance
 
-- **135,000+ RPS** on a single machine
-- **Sub-millisecond latency** (0.07ms P50, 0.25ms P95)
-- **3-5x lower tail latency** than k6 at all percentiles
-- **Low memory footprint** with Rust's zero-cost abstractions
+- **160,000+ RPS** from a single 16-core machine against a local endpoint
+- **Sub-millisecond overhead**: 0.076ms P50, 0.156ms P95 at 1,000 workers
+- Versus k6 at 1,000 workers (same machine, same test): **1.2x the throughput, 84x lower P95 latency, 7.7x less memory** ([benchmark and methodology](https://fusillade.io/blog/load-testing-benchmarks-2026))
+
+k6 is a trademark of Grafana Labs. Fusillade is not affiliated with Grafana Labs.
 
 ## Features
 
