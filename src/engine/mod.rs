@@ -51,6 +51,10 @@ fn eval_module<'js>(
 ///
 /// `scenario` is set as `__SCENARIO` for automatic tagging. `exec_fn` falls
 /// back to `default` when the scenario names a function that doesn't exist.
+/// Duration cap used when a run or scenario sets `iterations` but no
+/// `duration` (k6's `maxDuration` default).
+const ITERATIONS_MAX_DURATION: &str = "10m";
+
 /// Remove `envPassthrough` from a script's own `options`.
 ///
 /// Passthrough exposes every environment variable to the script through
@@ -554,9 +558,18 @@ impl Engine {
             let metrics_url = controller_metrics_url.clone();
             let metrics_auth = controller_metrics_auth.clone();
 
-            // Spawn multiple aggregator consumer threads for parallel metric processing
-            // This prevents the single-consumer bottleneck at high throughput
-            let num_aggregators = num_cpus::get().max(2) / 2;
+            // Spawn aggregator consumer threads. Aggregating a metric is cheap
+            // (a sharded histogram update); the cost is the channel hand-off.
+            // With many consumers the channel is often momentarily empty for
+            // each of them, and they burn CPU spinning and parking in recv()
+            // (profiled at ~13x the time spent aggregating with cores/2
+            // consumers). A few consumers keep up with >500K metrics/s and
+            // usually find work waiting. FUSILLADE_AGGREGATORS overrides.
+            let num_aggregators = std::env::var("FUSILLADE_AGGREGATORS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| (num_cpus::get() / 8).clamp(1, 4));
             for agg_id in 0..num_aggregators {
                 let rx = rx.clone();
                 let agg_handle = agg_handle.clone();
@@ -789,7 +802,15 @@ impl Engine {
                             .exec
                             .clone()
                             .unwrap_or_else(|| "default".to_string());
-                        let duration = scenario_config.duration.as_deref().unwrap_or("10s");
+                        // With an iteration budget the duration is only a cap: like
+                        // k6's maxDuration, default it to 10m so iterations finish.
+                        let duration = scenario_config.duration.as_deref().unwrap_or(
+                            if scenario_config.iterations.is_some() {
+                                ITERATIONS_MAX_DURATION
+                            } else {
+                                "10s"
+                            },
+                        );
                         let scenario_duration =
                             parse_duration(duration).unwrap_or(Duration::from_secs(10));
                         let workers = scenario_config.workers.unwrap_or(1);
@@ -1444,6 +1465,11 @@ impl Engine {
                                     {
                                         break;
                                     }
+                                    // Every worker has exhausted its iterations (or exited):
+                                    // nothing left to run, don't idle until the duration ends.
+                                    if active_workers.iter().all(|(h, _)| h.is_done()) {
+                                        break;
+                                    }
                                     std::thread::sleep(Duration::from_millis(100));
                                 }
 
@@ -1497,7 +1523,15 @@ impl Engine {
                     }
                     parsed
                 } else {
-                    let duration_str = config.duration.as_deref().unwrap_or("10s");
+                    let duration_str =
+                        config
+                            .duration
+                            .as_deref()
+                            .unwrap_or(if config.iterations.is_some() {
+                                ITERATIONS_MAX_DURATION
+                            } else {
+                                "10s"
+                            });
                     let workers = config.workers.unwrap_or(1);
                     let duration = parse_duration(duration_str)
                         .map_err(|_| anyhow::anyhow!("Invalid duration: '{}'", duration_str))?;
@@ -1506,6 +1540,7 @@ impl Engine {
 
                 duration_legacy = schedule_legacy.iter().map(|(d, _)| *d).sum();
             }
+            let peak_workers_legacy = schedule_legacy.iter().map(|(_, t)| *t).max().unwrap_or(0);
 
             // UNIFIED CONTROL LOOP
 
@@ -1533,6 +1568,14 @@ impl Engine {
                     && !control_state.is_stopped()
                 {
                     // Only break if natural finish (exclude paused time)
+                    break 'main_loop;
+                } else if config.iterations.is_some()
+                    && !active_legacy_workers.is_empty()
+                    && active_legacy_workers.len() >= peak_workers_legacy
+                    && active_legacy_workers.iter().all(|(h, _)| h.is_done())
+                {
+                    // Every worker has been spawned and finished its iterations:
+                    // end now instead of idling until the duration elapses.
                     break 'main_loop;
                 }
 

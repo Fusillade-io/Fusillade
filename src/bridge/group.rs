@@ -1,9 +1,11 @@
 use rquickjs::{Ctx, Function, Result};
 use std::cell::RefCell;
 
-thread_local! {
-    pub static CURRENT_GROUP: RefCell<String> = const { RefCell::new(String::new()) };
-}
+// Coroutine-local: a worker that yields inside group() (e.g. sleep) must not
+// have its group name changed by another worker on the same carrier thread.
+may::coroutine_local!(
+    static CURRENT_GROUP: RefCell<String> = RefCell::new(String::new())
+);
 
 pub fn get_current_group_prefix() -> String {
     CURRENT_GROUP.with(|g| {

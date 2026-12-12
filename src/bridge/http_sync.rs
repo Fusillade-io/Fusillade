@@ -257,7 +257,7 @@ fn hyper_response_to_sync(
     for (name, value) in response.headers() {
         let name_str = name.as_str().to_string();
         let value_str = value.to_str().unwrap_or("").to_string();
-        if name_str.to_lowercase() == "set-cookie" {
+        if name_str.eq_ignore_ascii_case("set-cookie") {
             set_cookie_headers.push(value_str.clone());
         }
         headers.insert(name_str, value_str);
@@ -503,7 +503,7 @@ fn execute_ureq_request(
                 let mut set_cookie_headers = Vec::new();
                 for name in response.headers_names() {
                     if let Some(val) = response.header(&name) {
-                        if name.to_lowercase() == "set-cookie" {
+                        if name.eq_ignore_ascii_case("set-cookie") {
                             set_cookie_headers.push(val.to_string());
                         }
                         resp_headers.insert(name, val.to_string());
@@ -655,14 +655,24 @@ fn default_content_type(headers: &mut HashMap<String, String>) {
 // Per-worker cookie jar: Set-Cookie responses are stored here and matching
 // cookies are injected into every outgoing request (both the pooled ureq path
 // and the IoBridge path). Also exposed to JS via http.cookieJar().
-thread_local! {
+//
+// Coroutine-local, not thread-local: workers are green threads multiplexed
+// onto carrier threads, so a thread-local jar was shared by every worker on
+// the same carrier and leaked session cookies between them. Outside a
+// coroutine (setup, tests) it falls back to thread-local storage.
+may::coroutine_local!(
     static COOKIE_JAR: std::cell::RefCell<cookie_store::CookieStore> =
-        std::cell::RefCell::new(cookie_store::CookieStore::default());
-}
+        std::cell::RefCell::new(cookie_store::CookieStore::default())
+);
 
 /// Merge the jar's cookies for `url` into the outgoing headers. A user-set
 /// Cookie header is kept; jar cookies are appended after it.
 fn apply_jar_cookies(url: &str, headers: &mut HashMap<String, String>) {
+    // Most load-test traffic carries no cookies: skip URL parsing (which
+    // showed up at several percent of CPU) when this worker's jar is empty.
+    if COOKIE_JAR.with(|jar| jar.borrow().iter_any().next().is_none()) {
+        return;
+    }
     let Ok(parsed) = url::Url::parse(url) else {
         return;
     };
@@ -859,15 +869,29 @@ thread_local! {
 }
 
 fn pool_reuse_heuristic(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    let key = format!(
-        "{}:{}",
-        parsed.host_str().unwrap_or(""),
-        parsed.port_or_known_default().unwrap_or(0)
-    );
-    SEEN_HOSTS.with(|seen| !seen.borrow_mut().insert(key))
+    // Keyed on the URL's scheme://authority prefix rather than a full parse:
+    // this runs on every request. Equivalent spellings of one origin (e.g. an
+    // explicit default port) count as separate first-time misses, which only
+    // affects this approximate statistic.
+    let key = origin_prefix(url);
+    SEEN_HOSTS.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen.contains(key) {
+            true
+        } else {
+            seen.insert(key.to_string());
+            false
+        }
+    })
+}
+
+/// The `scheme://authority` prefix of a URL string, without parsing it.
+fn origin_prefix(url: &str) -> &str {
+    let after_scheme = url.find("://").map_or(0, |i| i + 3);
+    let end = url[after_scheme..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| after_scheme + i);
+    &url[..end]
 }
 
 /// URL parser for HTTP URLs - used in test utilities.
@@ -1724,6 +1748,15 @@ pub fn register_sync_http(
 mod tests {
     use super::raw_http::parse_url;
     use super::*;
+
+    #[test]
+    fn test_origin_prefix() {
+        assert_eq!(origin_prefix("http://h:8080/a/b?q=1"), "http://h:8080");
+        assert_eq!(origin_prefix("https://example.com"), "https://example.com");
+        assert_eq!(origin_prefix("http://h?x=1"), "http://h");
+        assert_eq!(origin_prefix("http://h#frag"), "http://h");
+        assert_eq!(origin_prefix("no-scheme/path"), "no-scheme");
+    }
 
     fn auth_headers() -> HashMap<String, String> {
         [

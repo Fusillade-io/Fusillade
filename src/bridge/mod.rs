@@ -109,11 +109,13 @@ pub fn get_capture_errors_path() -> Option<&'static str> {
     CAPTURE_ERRORS_PATH.get().map(|s| s.as_str())
 }
 
-// Thread-local sleep tracker for accurate iteration timing
-// This tracks cumulative sleep time during an iteration so it can be excluded from response time metrics
-thread_local! {
-    static SLEEP_ACCUMULATED: RefCell<Duration> = const { RefCell::new(Duration::ZERO) };
-}
+// Per-worker sleep tracker for accurate iteration timing
+// This tracks cumulative sleep time during an iteration so it can be excluded from response time metrics.
+// Coroutine-local: sleep() yields the carrier thread, so with a thread-local
+// another worker's reset/sleep would corrupt this worker's total.
+may::coroutine_local!(
+    static SLEEP_ACCUMULATED: RefCell<Duration> = RefCell::new(Duration::ZERO)
+);
 
 /// Reset the sleep tracker at the start of each iteration
 pub fn reset_sleep_tracker() {

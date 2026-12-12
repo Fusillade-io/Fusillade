@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use arc_swap::ArcSwap;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -26,8 +26,10 @@ pub struct ControlState {
     pub paused: AtomicBool,
     /// Target worker count (for dynamic scaling)
     pub target_workers: AtomicUsize,
-    /// Tags to add to all metrics - uses Mutex for thread-safe updates
-    tags: Mutex<HashMap<String, String>>,
+    /// Tags to add to all metrics. Read by every worker on every iteration
+    /// and changed only by interactive control, so reads are lock-free
+    /// (copy-on-write) instead of contending on a shared mutex.
+    tags: ArcSwap<HashMap<String, String>>,
     /// Stop flag
     pub stopped: AtomicBool,
     /// Accumulated paused duration in milliseconds
@@ -43,7 +45,7 @@ impl ControlState {
         Self {
             paused: AtomicBool::new(false),
             target_workers: AtomicUsize::new(initial_workers),
-            tags: Mutex::new(HashMap::new()),
+            tags: ArcSwap::from_pointee(HashMap::new()),
             stopped: AtomicBool::new(false),
             total_paused_ms: AtomicU64::new(0),
             pause_started_ms: AtomicU64::new(0),
@@ -96,15 +98,18 @@ impl ControlState {
     }
 
     pub fn add_tag(&self, key: String, value: String) {
-        // Thread-safe update using Mutex
-        let mut tags = self.tags.lock();
-        tags.insert(key, value);
+        // Copy-on-write; rcu retries if another update races with this one
+        self.tags.rcu(|current| {
+            let mut tags = HashMap::clone(current);
+            tags.insert(key.clone(), value.clone());
+            tags
+        });
     }
 
     #[allow(dead_code)]
     pub fn get_tags(&self) -> HashMap<String, String> {
-        // Clone the tags to return owned value
-        self.tags.lock().clone()
+        // Owned copy for the metric; cloning the usual empty map does not allocate
+        HashMap::clone(&self.tags.load())
     }
 
     pub fn stop(&self) {

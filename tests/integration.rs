@@ -110,6 +110,14 @@ fn handle_connection(mut stream: TcpStream, hits: Arc<AtomicUsize>) {
                 b"cookie set".to_vec(),
                 "Set-Cookie: session=abc123; Path=/\r\n",
             ),
+            // /set-worker-cookie/<id> sets a cookie identifying the caller
+            ("GET", p) if p.starts_with("/set-worker-cookie/") => {
+                redirect_to = format!(
+                    "Set-Cookie: worker={}; Path=/\r\n",
+                    &p["/set-worker-cookie/".len()..]
+                );
+                ("200 OK", b"ok".to_vec(), redirect_to.as_str())
+            }
             ("GET", "/html") => (
                 "200 OK",
                 b"<html><body><h1 class=\"title\">Hello <b>World</b></h1></body></html>".to_vec(),
@@ -534,6 +542,66 @@ export default function () {{
         );
     }
     assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+}
+
+/// With an iteration budget the duration is only a cap: the run ends when
+/// every worker has finished its iterations instead of idling until the
+/// duration elapses.
+#[test]
+fn iterations_run_ends_when_workers_finish() {
+    let server = TestServer::start();
+    let script = format!(
+        "export default function () {{ http.get('{base}/ok'); }}",
+        base = server.base_url
+    );
+    let config = Config {
+        workers: Some(4),
+        iterations: Some(2),
+        duration: Some("60s".to_string()),
+        ..Default::default()
+    };
+    let (report, elapsed) = run_script_timed(script, config);
+    assert_eq!(report.total_requests, 8);
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "run idled until the duration cap: {elapsed:?}"
+    );
+}
+
+/// Each worker has its own cookie jar. Workers are green threads sharing
+/// carrier threads; a jar stored per OS thread leaked cookies between
+/// workers whenever one yielded (sleep) between setting and using a cookie.
+#[test]
+fn cookie_jars_are_isolated_between_workers() {
+    let server = TestServer::start();
+    let script = format!(
+        r#"
+export default function () {{
+    const me = String(__WORKER_ID);
+    http.get('{base}/set-worker-cookie/' + me);
+    sleep(0.005); // yield the carrier thread to other workers
+    const r = http.get('{base}/echo-headers');
+    check(r, {{
+        'only own cookie sent': (res) => res.body.includes('worker=' + me + '\r\n')
+            || res.body.includes('worker=' + me + ';'),
+    }});
+}}
+"#,
+        base = server.base_url
+    );
+
+    // More workers than carrier threads (capped at 128), so workers share carriers.
+    let workers = 160;
+    let iterations = 2;
+    let report = run_script(script, iterations_config(workers, iterations));
+
+    let total = (workers as u64 * iterations) as usize;
+    assert_eq!(
+        report.checks.get("only own cookie sent"),
+        Some(&(total, total)),
+        "cookies leaked between workers: {:?}",
+        report.checks
+    );
 }
 
 /// http.file() markers expand into multipart file parts, via FormData and

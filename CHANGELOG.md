@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Cookies leaked between workers.** The cookie jar was stored per OS thread, but workers are green threads sharing carrier threads, so once a script yielded (for example in `sleep()`), workers sent each other's session cookies. Each worker now has its own jar, as documented
+- The `iteration` duration metric and `group()` names had the same problem: another worker on the same carrier could reset the sleep tracker or change the current group. Both are now per worker
+- Runs with an `iterations` budget no longer idle until `duration` elapses after every worker has finished
+- `iterations` without a `duration` capped the run at 10 seconds, cutting tests short. The cap is now 10 minutes, matching k6's `maxDuration` default
+
+### Performance
+- **Up to 16% more throughput and 15-20% less CPU per request** on unthrottled HTTP tests (50 workers: 138K to 161K req/s, 66.6 to 53.4 us CPU per request; 500 workers: 152K to 167K req/s)
+- Fewer metric aggregator threads (cores / 8, between 1 and 4; override with `FUSILLADE_AGGREGATORS`). With cores / 2 consumers they spent ~13x more time waiting on the metrics channel than aggregating
+- URLs are no longer fully parsed for the cookie jar when it is empty, or for connection-reuse accounting
+- Run-level tags are read without taking a shared lock on every iteration
+
 ### Security
 - **A script could enable `envPassthrough` from its own `options` and read every environment variable through `__ENV`**, including credentials of the host running it. The option is now ignored (with a warning) when set by a script; only `--env-passthrough` or the config file can enable it
 
