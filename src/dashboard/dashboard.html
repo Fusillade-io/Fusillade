@@ -31,7 +31,7 @@
   .msg { color: var(--muted); font-size: 13px; }
   .grid { display: grid; gap: 14px; }
   .kpis { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin-bottom: 14px; }
-  .charts { grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); margin-bottom: 14px; }
+  .charts { grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); margin-bottom: 14px; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
   .kpi .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
   .kpi .value { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
@@ -272,6 +272,9 @@ $("workers").oninput = () => { workersDirty = true; };
 $("apply").onclick = async () => {
   const n = parseInt($("workers").value, 10);
   if (!(n >= 1)) { $("msg").textContent = "Enter a worker count of at least 1"; return; }
+  // Guard against typos such as 60150 for 150: confirm large jumps.
+  const current = (lastSnapshot && lastSnapshot.workers_active) || 1;
+  if ((n > current * 5 || n > 5000) && !confirm("Scale from " + fmt(current) + " to " + fmt(n) + " workers?")) { return; }
   await control({ action: "ramp", workers: n }, "Scaling to " + fmt(n) + " workers");
   workersDirty = false;
 };
