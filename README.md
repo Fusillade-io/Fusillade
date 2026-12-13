@@ -1,28 +1,34 @@
-# Fusillade 
+# Fusillade
 
-**High-performance load testing engine written in Rust. JavaScript scripting. Production-ready.**
+**Load tests in JavaScript, run by a Rust engine.** HTTP/1.1, HTTP/2, WebSocket, gRPC, MQTT, AMQP, SSE and headless Chromium in one tool, with a live browser dashboard and sub-millisecond overhead per request.
 
-Fusillade is a modern load testing platform that combines the raw speed of **Rust** with the developer-friendly scripting of **JavaScript**.
+[![Release](https://img.shields.io/github/v/release/Fusillade-io/Fusillade)](https://github.com/Fusillade-io/Fusillade/releases)
+[![npm](https://img.shields.io/npm/v/@fusillade-io/fusillade)](https://www.npmjs.com/package/@fusillade-io/fusillade)
+[![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
-## Installation
+![fusillade run --dashboard: live charts, worker scaling and pause/resume](docs/dashboard.gif)
 
-**[Download latest release](https://github.com/Fusillade-io/Fusillade/releases)** (Recommended)
+[Website](https://fusillade.io) · [Docs](https://fusillade.io/docs) · [Migrating from k6](https://fusillade.io/docs/migrating-from-k6) · [Compare](https://fusillade.io/compare) · [Changelog](CHANGELOG.md)
 
-Or build from source:
+## Try it in 30 seconds
+
 ```bash
-cargo install --path .
+npm install -g @fusillade-io/fusillade
+fusillade init -o test.js          # starter script
+fusillade run test.js --dashboard  # opens a live dashboard at http://127.0.0.1:5680
 ```
 
-See [INSTALL.md](INSTALL.md) for detailed installation instructions (Docker, Source, Windows, etc).
+Binaries for Linux, macOS and Windows are also on the [releases page](https://github.com/Fusillade-io/Fusillade/releases). To build from source: `cargo install --git https://github.com/Fusillade-io/Fusillade --locked` (the crates.io package named `fusillade` is a different project). See [INSTALL.md](INSTALL.md) for Docker and other options.
 
-## Quick Start
-```bash
-# Run a test
-fusillade run scenarios/test.js
+## Why Fusillade
 
-# Or use the short alias
-fusi run scenarios/test.js
-```
+- **Every protocol in one script**: no plugins or custom builds for MQTT, AMQP, SSE or gRPC.
+- **Watch and steer a running test**: terminal UI or browser dashboard; pause, resume and change the worker count without restarting.
+- **Accurate numbers**: the engine adds well under a millisecond per request, so the latency you see is your server's.
+- **CI-ready**: thresholds such as `p(95)<500` set the exit code; results export to JSON, CSV, HTML, StatsD and OpenTelemetry.
+- **Chaos built in**: `--jitter` and `--drop` show how your system behaves when the network does not.
+- **Coming from k6?** Options, stages, thresholds, `check`, `group`, `setup`/`teardown` and `__VU` work the same; remove the `k6/*` imports. See the [migration guide](https://fusillade.io/docs/migrating-from-k6).
+- **Need it run for you?** The [Launch Readiness Review](https://fusillade.io/services) tests your launch and delivers a go / no-go report.
 
 ## Example Test
 
