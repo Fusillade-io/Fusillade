@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-13
+
+### Fixed
+- **`sleep()` no longer serialises workers.** A worker woke from `sleep()` on the runtime's single timer thread and ran its next steps there, so requests made right after a sleep queued behind each other and a 20 ms sleep took about 100 ms. Scripts with think time ran far slower than configured whenever the server took milliseconds to answer: 20 workers looping `sleep(0.02)` and a GET against a server answering in about 5 ms made 830 requests in 4 seconds, now 3,233; 50 workers doing 20 such iterations against a fast local server took 42 seconds, now under 2. Workers now return to the worker pool as soon as they wake. Applies to `sleep`, `sleepRandom`, iteration pacing and the ramping executors
+- Dashboard: asks for confirmation before scaling to more than 5 times the current workers or above 5,000, so a mistyped worker count does not start a huge test; the three charts fit on one row on 1280-pixel screens
+
+### Performance
+- Release benchmark, ramping scenario (sleep of 50 ms against a localhost server answering in 0.05 ms): 3,434 requests/s against 3,421 in 1.8.0; p95 0.125 ms against 0.075 ms, because workers waking from sleep now run in parallel instead of one at a time. The fix matters when responses take milliseconds, as real servers do
+
 ## [1.8.0] - 2026-12-12
 
 ### Added
