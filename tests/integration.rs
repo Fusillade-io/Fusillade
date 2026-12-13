@@ -612,6 +612,26 @@ fn iterations_run_ends_when_workers_finish() {
     );
 }
 
+/// Workers resume from sleep() on the runtime's timer thread; unless they
+/// move back to the worker pool right away, everything after the sleep is
+/// serialised there and a 20 ms sleep stretched to about 100 ms.
+#[test]
+fn sleep_does_not_serialise_workers() {
+    let server = TestServer::start();
+    let script = format!(
+        "export default function () {{ sleep(0.02); http.get('{base}/ok'); }}",
+        base = server.base_url
+    );
+    // 20 iterations of a 20 ms sleep: about 2 s with engine start-up in a
+    // debug build; over 40 s when wake-ups are serialised.
+    let (report, elapsed) = run_script_timed(script, iterations_config(50, 20));
+    assert_eq!(report.total_requests, 1000);
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "sleeping workers were serialised: {elapsed:?}"
+    );
+}
+
 /// Each worker has its own cookie jar. Workers are green threads sharing
 /// carrier threads; a jar stored per OS thread leaked cookies between
 /// workers whenever one yielded (sleep) between setting and using a cookie.

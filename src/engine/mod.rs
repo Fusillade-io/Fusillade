@@ -936,7 +936,7 @@ impl Engine {
                                                     while running.load(Ordering::Relaxed) {
                                                         // Check for pause
                                                         while control_state.is_paused() && running.load(Ordering::Relaxed) {
-                                                            may::coroutine::sleep(Duration::from_millis(100));
+                                                            crate::bridge::coroutine_sleep(Duration::from_millis(100));
                                                         }
                                                         if control_state.is_stopped() || !running.load(Ordering::Relaxed) {
                                                             break;
@@ -1181,7 +1181,7 @@ impl Engine {
                                                         while control_state.is_paused()
                                                             && running_clone.load(Ordering::Relaxed)
                                                         {
-                                                            may::coroutine::sleep(
+                                                            crate::bridge::coroutine_sleep(
                                                                 Duration::from_millis(100),
                                                             );
                                                         }
@@ -1210,7 +1210,7 @@ impl Engine {
                                                         }
                                                         if let Some(min_dur) = min_iter_duration {
                                                             if elapsed < min_dur {
-                                                                may::coroutine::sleep(
+                                                                crate::bridge::coroutine_sleep(
                                                                     min_dur - elapsed,
                                                                 );
                                                             }
@@ -1411,7 +1411,7 @@ impl Engine {
                                     while running_clone.load(Ordering::Relaxed) {
                                         // Pause logic - use may sleep to yield coroutine
                                         while control_state.is_paused() && running_clone.load(Ordering::Relaxed) {
-                                            may::coroutine::sleep(Duration::from_millis(100));
+                                            crate::bridge::coroutine_sleep(Duration::from_millis(100));
                                         }
                                         if control_state.is_stopped() || !running_clone.load(Ordering::Relaxed) {
                                             break;
@@ -1448,7 +1448,7 @@ impl Engine {
                                         }
                                         if let Some(min_dur) = min_iter_duration {
                                             if elapsed < min_dur {
-                                                may::coroutine::sleep(min_dur - elapsed);
+                                                crate::bridge::coroutine_sleep(min_dur - elapsed);
                                             }
                                         }
                                         // No artificial delay - let async I/O provide natural pacing
@@ -1775,9 +1775,9 @@ impl Engine {
                                                 while control_state.is_paused()
                                                     && running_clone.load(Ordering::Relaxed)
                                                 {
-                                                    may::coroutine::sleep(Duration::from_millis(
-                                                        100,
-                                                    ));
+                                                    crate::bridge::coroutine_sleep(
+                                                        Duration::from_millis(100),
+                                                    );
                                                 }
                                                 if control_state.is_stopped()
                                                     || !running_clone.load(Ordering::Relaxed)
@@ -1804,7 +1804,9 @@ impl Engine {
                                                 }
                                                 if let Some(min_dur) = min_iter_duration {
                                                     if elapsed < min_dur {
-                                                        may::coroutine::sleep(min_dur - elapsed);
+                                                        crate::bridge::coroutine_sleep(
+                                                            min_dur - elapsed,
+                                                        );
                                                     }
                                                 }
                                                 // No artificial delay - let async I/O provide natural pacing

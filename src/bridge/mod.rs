@@ -118,6 +118,17 @@ may::coroutine_local!(
 );
 
 /// Reset the sleep tracker at the start of each iteration
+/// Sleep the current worker without stalling other workers.
+///
+/// `may` resumes a sleeping coroutine on its single timer thread, so whatever
+/// the worker does next (JavaScript, request setup) would run there, serialised
+/// with every other worker waking up at the same time. Yielding right after the
+/// sleep hands the coroutine back to the worker pool before it does any work.
+pub fn coroutine_sleep(dur: Duration) {
+    may::coroutine::sleep(dur);
+    may::coroutine::yield_now();
+}
+
 pub fn reset_sleep_tracker() {
     SLEEP_ACCUMULATED.with(|s| *s.borrow_mut() = Duration::ZERO);
 }
@@ -472,7 +483,7 @@ pub fn register_globals_sync<'js>(
         Function::new(ctx.clone(), move |secs: f64| {
             let dur = Duration::from_secs_f64(secs);
             track_sleep(dur);
-            may::coroutine::sleep(dur);
+            crate::bridge::coroutine_sleep(dur);
         }),
     )?;
 
@@ -486,7 +497,7 @@ pub fn register_globals_sync<'js>(
             };
             let dur = Duration::from_secs_f64(duration);
             track_sleep(dur);
-            may::coroutine::sleep(dur);
+            crate::bridge::coroutine_sleep(dur);
         }),
     )?;
 
@@ -553,10 +564,9 @@ pub fn register_globals_sync_fast<'js>(
     globals.set(
         "sleep",
         Function::new(ctx.clone(), move |secs: f64| {
-            // Use may::coroutine::sleep for green thread compatibility
             let dur = Duration::from_secs_f64(secs);
             track_sleep(dur);
-            may::coroutine::sleep(dur);
+            crate::bridge::coroutine_sleep(dur);
         }),
     )?;
 
@@ -568,10 +578,9 @@ pub fn register_globals_sync_fast<'js>(
             } else {
                 min + rand::thread_rng().gen::<f64>() * (max - min)
             };
-            // Use may::coroutine::sleep for green thread compatibility
             let dur = Duration::from_secs_f64(duration);
             track_sleep(dur);
-            may::coroutine::sleep(dur);
+            crate::bridge::coroutine_sleep(dur);
         }),
     )?;
 
